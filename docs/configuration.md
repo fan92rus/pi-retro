@@ -56,6 +56,7 @@ You can override the config file path with the `PI_RETRO_CONFIG` environment var
 | `provider` | Yes | — | `"openai-compatible"` or `"anthropic"`. |
 | `baseUrl` | Yes | — | Base URL of the API endpoint (trailing slashes are normalized automatically). |
 | `model` | Yes | — | Model identifier sent to the API. |
+| `piProvider` | No | — | pi provider id from the `/model` list (e.g. `qwen-token-plan`). When set, pi resolves stored credentials (`auth.json`, `models.json`, provider env) at request time — no key copy needed. Captured automatically by `/retro setup` when picking from the model list. |
 | `apiKeyEnv` | No | — | Environment variable name holding the API key (recommended over `apiKey`). |
 | `apiKey` | No | — | Inline API key string (optional; prefer `apiKeyEnv` so secrets stay out of config files). |
 | `maxTokens` | No | `4096` | Max output tokens requested from the model. |
@@ -152,3 +153,4 @@ You can override the config file path with the `PI_RETRO_CONFIG` environment var
 - A session file is scanned if it has never been processed and its `mtime` is newer than `lastRunIso`, or if its `mtime` increased since it was last recorded in `processedSessions`.
 - `/retro dry-run` never modifies `stateFile`.
 - To re-process all sessions from scratch, delete `stateFile`.
+- **Interrupted runs**: pressing Esc during `/retro` saves a checkpoint (`pi-retro-checkpoint.json` next to `stateFile`) with the pending proposals and outcomes so far. The cursor above only advances when a run completes. `/retro` resumes the checkpoint automatically; `/retro discard` drops it.

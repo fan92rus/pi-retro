@@ -52,11 +52,12 @@ The revert commit enters git history so future `/retro` runs won't oscillate bac
 
 | Command | Behavior |
 |---|---|
-| `/retro` | Collect new sessions since last run → Propose → Judge → auto-commit adopted changes (1 atomic commit each), log rejections to `DECISIONS.md`, reload `pi`, and print a concise summary |
+| `/retro` | Collect new sessions since last run → Propose → Judge → auto-commit adopted changes (1 atomic commit each), log rejections to `DECISIONS.md`, reload `pi`, and print a concise summary. Shows a blocking live progress screen (step, active model, elapsed, ETA); **Esc stops and saves a checkpoint** — run `/retro` again to resume. If a checkpoint exists, `/retro` resumes it automatically. |
 | `/retro setup` | Interactive in-`pi` setup wizard for harness repo, optional external git remote, Proposer & Judge models, config, and `AGENTS.md` symlink |
 | `/retro dry-run` | Run Collect → Propose → Judge without committing or advancing the session cursor |
 | `/retro status` | Show harness repo path, proposer/judge models, last run timestamp, and last 5 harness commits |
 | `/retro revert <sha>` | Run `git revert --no-edit <sha>` in the harness repo and reload `pi` |
+| `/retro discard` | Drop the saved checkpoint of an interrupted run (next `/retro` starts fresh) |
 
 ## How It Works
 

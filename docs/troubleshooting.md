@@ -8,6 +8,17 @@ Create `~/.pi/agent/pi-retro.json` following [docs/configuration.md](./configura
 
 Yes. Proposer and Judge are independent, stateless API calls (separate instances with their own system prompts), so the same `provider`/`model` may be configured for both. Using a different model for the judge is still a reasonable choice for stronger independence, but it is not required.
 
+## `LLM request failed ... HTTP 401` (no API key provided)
+
+Models picked from pi's `/model` list authenticate through pi's own credential resolution (`auth.json` via `/login`, `models.json`, provider env vars). pi-retro resolves these at request time via the model's `piProvider` id; configs written by older versions are matched against the registry by model id + base URL. If it still fails:
+- Run `/login` for that provider in pi (or export its env var in the shell that starts pi).
+- For manual/custom model entries, set `apiKeyEnv` (or `piProvider`) in `proposer`/`judge`.
+- pi-retro never logs or commits keys; `auth.json` stays out of git.
+
+## `pi-retro stopped — progress saved` (after pressing Esc)
+
+The run was aborted and a checkpoint was written next to the state file (`pi-retro-checkpoint.json`). Already-judged proposals stay committed; pending ones are kept. Run `/retro` to resume where you left off, or `/retro discard` to drop the checkpoint. The session cursor only advances when a run completes, so no sessions are lost. Aborting during the proposer call leaves no checkpoint (nothing was decided yet).
+
 ## `pi-retro: no new sessions since last run.`
 
 `pi-retro` only scans `.jsonl` files modified after `lastRunIso` (and whose `mtime` changed since `processedSessions` in `stateFile`).

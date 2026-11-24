@@ -7,15 +7,17 @@ import test from "node:test";
 import { loadState, validateConfig, type ModelConfig, type RetroConfig } from "../extension/config.ts";
 import { getRecentCommits } from "../extension/git.ts";
 import piRetroExtension, {
+  createPiAuthResolver,
+  formatRetroStatus,
   handleConfigureTool,
   handleRetroCommand,
   inputWithDefault,
   type PiCommandContext,
   type PiExtensionAPI,
 } from "../extension/index.ts";
-import { createFetchLlmClient, type LlmClient, type LlmPrompt } from "../extension/llm.ts";
-import { estimateHistoricalSavings, runRetro } from "../extension/retro.ts";
-import { ensureSymlink, setupHarnessRepo } from "../extension/setup.ts";
+import { createFetchLlmClient, extractJson, type LlmClient, type LlmPrompt } from "../extension/llm.ts";
+import { estimateHistoricalSavings, runRetro, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
+import { ensureSymlink, modelConfigFromRegistry, setupHarnessRepo } from "../extension/setup.ts";
 
 function setupFixture(): {
   rootDir: string;
@@ -351,6 +353,366 @@ test("createFetchLlmClient supports openai-compatible and anthropic endpoints", 
   assert.equal(anthropicReply, "anthropic-ok");
   assert.equal(requests[1]?.url, "https://api.anthropic.com/v1/messages");
   assert.equal(requests[1]?.headers["x-api-key"], "k2");
+});
+
+test("createFetchLlmClient uses pi-resolved auth and lets explicit config keys win", async () => {
+  const requests: Array<{ url: string; headers: Record<string, string> }> = [];
+  const fakeFetch: typeof fetch = async (input, init) => {
+    requests.push({ url: String(input), headers: (init?.headers ?? {}) as Record<string, string> });
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  const client = createFetchLlmClient(fakeFetch, async () => ({
+    apiKey: "pi-resolved-test-key",
+    headers: { "X-Plan": "token" },
+    baseUrl: "http://pi-host/v1",
+  }));
+
+  await client.complete(
+    { provider: "openai-compatible", baseUrl: "http://stale-config/v1", model: "m" },
+    { system: "s", user: "u" },
+  );
+  assert.equal(requests[0]?.url, "http://pi-host/v1/chat/completions");
+  assert.equal(requests[0]?.headers.Authorization, "Bearer pi-resolved-test-key");
+  assert.equal(requests[0]?.headers["X-Plan"], "token");
+
+  await client.complete(
+    { provider: "openai-compatible", baseUrl: "http://pi-host/v1", model: "m", apiKey: "explicit" },
+    { system: "s", user: "u" },
+  );
+  assert.equal(requests[1]?.headers.Authorization, "Bearer explicit");
+});
+
+test("createPiAuthResolver resolves pi provider credentials, matches legacy configs, fails clearly", async () => {
+  const registry = {
+    getAvailable: () => [
+      { provider: "qwen-token-plan", id: "qwen4-max-preview", baseUrl: "https://qwen.example/v1" },
+    ],
+    find: (provider: string, modelId: string) =>
+      provider === "qwen-token-plan" && modelId === "qwen4-max-preview" ? { provider, id: modelId } : undefined,
+    getApiKeyAndHeaders: async () => ({
+      ok: true,
+      apiKey: "resolved-test-key",
+      headers: { "X-Plan": "token" },
+      baseUrl: "https://qwen.example/v1",
+    }),
+    getApiKeyForProvider: async (provider: string) =>
+      provider === "qwen-token-plan" ? "resolved-test-key" : undefined,
+  };
+  const resolver = createPiAuthResolver(registry)!;
+
+  const base = { provider: "openai-compatible" as const, baseUrl: "https://qwen.example/v1", model: "qwen4-max-preview" };
+  const withId = await resolver({ ...base, piProvider: "qwen-token-plan" });
+  assert.equal(withId?.apiKey, "resolved-test-key");
+
+  // Legacy config without piProvider: matched via registry id + baseUrl
+  const legacy = await resolver(base);
+  assert.equal(legacy?.apiKey, "resolved-test-key");
+
+  // Unknown model: no auth resolved
+  assert.equal(await resolver({ ...base, model: "other" }), undefined);
+
+  // Broken pi auth without explicit config credentials: clear error
+  const broken = createPiAuthResolver({
+    ...registry,
+    getApiKeyAndHeaders: async () => ({ ok: false, error: "no credentials stored" }),
+  })!;
+  await assert.rejects(() => broken(base), /No pi credentials for provider "qwen-token-plan"/);
+
+  // Explicit config key present: fall through instead of failing
+  const fallback = await broken({ ...base, apiKey: "explicit" });
+  assert.equal(fallback, undefined);
+
+  assert.equal(createPiAuthResolver(undefined), undefined);
+  assert.equal(createPiAuthResolver({}), undefined);
+});
+
+test("modelConfigFromRegistry keeps the pi provider id for credential resolution", () => {
+  const cfg = modelConfigFromRegistry({
+    provider: "qwen-token-plan",
+    id: "qwen4-max-preview",
+    baseUrl: "https://qwen.example/v1",
+  });
+  assert.equal(cfg.piProvider, "qwen-token-plan");
+  assert.equal(cfg.provider, "openai-compatible");
+  assert.equal(cfg.baseUrl, "https://qwen.example/v1");
+  assert.equal(cfg.model, "qwen4-max-preview");
+});
+
+test("runRetro emits progress phases with steps and measured call durations", async () => {
+  const fx = setupFixture();
+  try {
+    const events: RetroProgress[] = [];
+    const llm: LlmClient = { async complete() { return "[]"; } };
+    await runRetro(fx.config, { dryRun: true, llm, onProgress: (p) => events.push(p) });
+    assert.deepEqual(events.map((e) => e.phase), ["collect", "history", "propose", "apply"]);
+    assert.equal(events[2]?.step, 1);
+    assert.equal(events[2]?.totalSteps, 2 + fx.config.maxProposalsPerRun);
+    assert.equal(events[2]?.timeoutMs, 120000);
+    assert.equal(events[3]?.remainingCalls, 0);
+    assert.ok(events[3]?.avgCallMs !== undefined);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("formatRetroStatus shows step, elapsed, and ETA or timeout cap", () => {
+  const base: RetroProgress = { phase: "judge", label: "judging 1/2", step: 2, totalSteps: 4, remainingCalls: 2 };
+  assert.equal(formatRetroStatus(base, 5000), "retro 2/4 · judging 1/2 · 5s");
+  assert.equal(
+    formatRetroStatus({ ...base, timeoutMs: 120000 }, 5000),
+    "retro 2/4 · judging 1/2 · 5s · max 120s/call",
+  );
+  assert.equal(
+    formatRetroStatus({ ...base, avgCallMs: 30000 }, 5000),
+    "retro 2/4 · judging 1/2 · 5s · ~55s left",
+  );
+  assert.equal(
+    formatRetroStatus({ ...base, remainingCalls: 0, avgCallMs: 30000 }, 5000),
+    "retro 2/4 · judging 1/2 · 5s",
+  );
+});
+
+test("extractJson tolerates trailing commas, comments, and prose around JSON", () => {
+  assert.deepEqual(extractJson('[{"a":1,},]'), [{ a: 1 }]);
+  assert.deepEqual(extractJson('{"a":1, // note\n "b":2}'), { a: 1, b: 2 });
+  assert.deepEqual(extractJson('{"a":1 /* block */, "b":2}'), { a: 1, b: 2 });
+  assert.deepEqual(extractJson('Sure! Here you go: [{"a":1}] — hope that helps.'), [{ a: 1 }]);
+  assert.deepEqual(extractJson('```json\n[{"a":1}]\n```'), [{ a: 1 }]);
+  // Strings containing // or commas are untouched
+  assert.deepEqual(extractJson('{"url":"http://x/y","s":"a, b"}'), { url: "http://x/y", s: "a, b" });
+});
+
+test("extractJson failure is descriptive and scrubs secrets in the snippet", () => {
+  const broken = '{"title": "unterminated';
+  assert.throws(() => extractJson(broken), /Could not parse LLM JSON/);
+
+  const withSecret = `Bearer abcdefghijklmnop12345678 ${broken}`;
+  try {
+    extractJson(withSecret);
+    assert.fail("expected throw");
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    assert.match(msg, /Near:/);
+    assert.ok(!msg.includes("abcdefghijklmnop12345678"));
+    assert.match(msg, /REDACTED/);
+  }
+});
+
+test("runRetro retries proposer once on invalid JSON and succeeds", async () => {
+  const fx = setupFixture();
+  try {
+    let calls = 0;
+    const llm: LlmClient = {
+      async complete() {
+        calls++;
+        return calls === 1 ? '[{"id": "x", "action": "add", "title": "unterminated' : "[]";
+      },
+    };
+    const result = await runRetro(fx.config, { dryRun: true, llm });
+    assert.equal(calls, 2);
+    assert.equal(result.proposalsReceived, 0);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("runRetro fails with a descriptive error when proposer JSON stays invalid", async () => {
+  const fx = setupFixture();
+  try {
+    const llm: LlmClient = {
+      async complete() {
+        return '[{"id": "x", "title": "unterminated';
+      },
+    };
+    await assert.rejects(
+      () => runRetro(fx.config, { dryRun: true, llm }),
+      /Could not parse LLM JSON/,
+    );
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+const checkpointProposals = JSON.stringify([
+  {
+    id: "p1", action: "update", path: "AGENTS.md", title: "Rule one", rationale: "R",
+    evidence: ["session sess-abc: friction one"], historyCheck: "none", content: "# Harness\n\n- rule one\n",
+  },
+  {
+    id: "p2", action: "add", path: "skills/two.md", title: "Rule two", rationale: "R",
+    evidence: ["session sess-abc: friction two"], historyCheck: "none", content: "# Two\n",
+  },
+]);
+
+test("runRetro saves checkpoint on abort and resumes to completion", async () => {
+  const fx = setupFixture();
+  try {
+    const controller = new AbortController();
+    let judgeCalls = 0;
+    const abortingLlm: LlmClient = {
+      async complete(model, _prompt, signal) {
+        if (model.model === "proposer-model-a") {
+          return checkpointProposals;
+        }
+        judgeCalls++;
+        if (judgeCalls === 2) {
+          controller.abort();
+        }
+        signal?.throwIfAborted();
+        return JSON.stringify({ verdict: "adopt", reason: "ok", oscillationRisk: "none" });
+      },
+    };
+    await assert.rejects(() => runRetro(fx.config, { llm: abortingLlm, signal: controller.signal }));
+
+    // p1 adopted & committed; p2 pending; session cursor NOT advanced
+    const cp = loadCheckpoint(fx.config.stateFile);
+    assert.ok(cp);
+    assert.equal(cp.pending.length, 1);
+    assert.equal(cp.pending[0]?.id, "p2");
+    assert.equal(cp.adopted.length, 1);
+    assert.equal(loadState(fx.config.stateFile).lastRunIso, null);
+    assert.equal(getRecentCommits(fx.harnessRepo, 10).length, 2);
+
+    // Resume: proposer must not run again; remaining proposal is judged and committed
+    const resumeLlm: LlmClient = {
+      async complete(model) {
+        if (model.model === "proposer-model-a") {
+          throw new Error("proposer must not run on resume");
+        }
+        return JSON.stringify({ verdict: "adopt", reason: "ok", oscillationRisk: "none" });
+      },
+    };
+    const result = await runRetro(fx.config, { llm: resumeLlm });
+    assert.equal(result.adopted.length, 2);
+    assert.equal(result.proposalsReceived, 2);
+    assert.equal(loadCheckpoint(fx.config.stateFile), null);
+    assert.ok(loadState(fx.config.stateFile).lastRunIso);
+    assert.equal(getRecentCommits(fx.harnessRepo, 10).length, 3);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("abort during proposer leaves no checkpoint and no state", async () => {
+  const fx = setupFixture();
+  try {
+    const controller = new AbortController();
+    const llm: LlmClient = {
+      async complete(_model, _prompt, signal) {
+        controller.abort();
+        signal?.throwIfAborted();
+        return "";
+      },
+    };
+    await assert.rejects(() => runRetro(fx.config, { llm, signal: controller.signal }));
+    assert.equal(loadCheckpoint(fx.config.stateFile), null);
+    assert.equal(loadState(fx.config.stateFile).lastRunIso, null);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("dry-run never writes checkpoints", async () => {
+  const fx = setupFixture();
+  try {
+    const llm: LlmClient = {
+      async complete(model) {
+        return model.model === "proposer-model-a"
+          ? checkpointProposals
+          : JSON.stringify({ verdict: "adopt", reason: "ok", oscillationRisk: "none" });
+      },
+    };
+    await runRetro(fx.config, { dryRun: true, llm });
+    assert.equal(loadCheckpoint(fx.config.stateFile), null);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("/retro dry-run blocks input via custom UI and closes it when the run settles", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-retro-block-ui-"));
+  try {
+    const harnessDir = path.join(tmpDir, "harness");
+    setupHarnessRepo(harnessDir);
+    const emptySessions = path.join(tmpDir, "sessions");
+    fs.mkdirSync(emptySessions, { recursive: true });
+    const configPath = path.join(tmpDir, "pi-retro.json");
+    fs.writeFileSync(configPath, JSON.stringify({
+      harnessRepo: harnessDir,
+      sessionsDir: emptySessions,
+      stateFile: path.join(tmpDir, "state.json"),
+      proposer: { provider: "openai-compatible", baseUrl: "http://localhost:1234/v1", model: "m-a", piProvider: "plan-x" },
+      judge: { provider: "openai-compatible", baseUrl: "http://localhost:1234/v1", model: "m-a", piProvider: "plan-x" },
+    }), "utf8");
+
+    let component: { render(width: number): string[]; handleInput(data: string): void } | undefined;
+    let doneCalled = false;
+    const notifications: string[] = [];
+    const ctx: PiCommandContext = {
+      ui: {
+        notify(message) {
+          notifications.push(message);
+        },
+        custom(factory) {
+          let resolveDone: (value?: unknown) => void = () => {};
+          const promise = new Promise<unknown>((resolve) => {
+            resolveDone = resolve;
+          });
+          component = factory(
+            { requestRender() {} },
+            undefined,
+            { matches: () => false },
+            (value) => {
+              doneCalled = true;
+              resolveDone(value);
+            },
+          );
+          return promise;
+        },
+      },
+      async reload() {},
+    };
+
+    await handleRetroCommand("dry-run", ctx, configPath);
+    assert.ok(component, "custom blocking component was created");
+    assert.ok(doneCalled, "component closed when run settled");
+    const lines = component.render(120).join("\n");
+    assert.ok(lines.includes("pi-retro"));
+    assert.ok(lines.includes("Proposer: plan-x/m-a"));
+    assert.ok(lines.includes("Esc"));
+    assert.ok(notifications.some((n) => n.includes("no new sessions")));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("/retro discard clears a saved checkpoint", async () => {
+  const fx = setupFixture();
+  try {
+    saveCheckpoint(fx.config.stateFile, {
+      version: 1,
+      nowIso: new Date().toISOString(),
+      sessionsScanned: 1,
+      totalProposals: 1,
+      pending: [],
+      adopted: [],
+      rejected: [],
+      skipped: [],
+    });
+    assert.ok(loadCheckpoint(fx.config.stateFile));
+    const ctx: PiCommandContext = {
+      ui: { notify() {} },
+      async reload() {},
+    };
+    await handleRetroCommand("discard", ctx, fx.configPath);
+    assert.equal(loadCheckpoint(fx.config.stateFile), null);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
 });
 
 test("pi extension registers resources_discover, /retro status, and /retro revert with reload", async () => {

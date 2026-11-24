@@ -1,4 +1,6 @@
-import { loadState, saveState, type RetroConfig } from "./config.ts";
+import fs from "node:fs";
+import path from "node:path";
+import { expandHome, loadState, saveState, type RetroConfig } from "./config.ts";
 import {
   assertCleanWorkingTree,
   commitProposal,
@@ -14,7 +16,7 @@ import {
   type HarnessFile,
 } from "./harness.ts";
 import { loadHarnessHistory } from "./history.ts";
-import { createFetchLlmClient, extractJson, type LlmClient } from "./llm.ts";
+import { createFetchLlmClient, extractJson, DEFAULT_LLM_TIMEOUT_MS, type LlmClient, type LlmPrompt, type PiAuthResolver } from "./llm.ts";
 import {
   collectRecentSessionsForHistoryCheck,
   collectSessions,
@@ -64,10 +66,73 @@ export interface SkippedOutcome {
   reason: string;
 }
 
+export interface RetroProgress {
+  phase: "collect" | "history" | "propose" | "judge" | "apply";
+  label: string;
+  step: number;
+  totalSteps: number;
+  /** LLM calls still to finish, including the current one. */
+  remainingCalls: number;
+  /** Measured average duration of completed LLM calls this run (ETA basis). */
+  avgCallMs?: number;
+  /** Timeout cap of the current LLM call. */
+  timeoutMs?: number;
+}
+
 export interface RetroRunOptions {
   dryRun?: boolean;
   llm?: LlmClient;
   nowIso?: string;
+  authResolver?: PiAuthResolver;
+  onProgress?: (progress: RetroProgress) => void;
+  signal?: AbortSignal;
+}
+
+/** Persisted mid-run state so an aborted /retro can be resumed with /retro. */
+export interface RetroCheckpoint {
+  version: 1;
+  nowIso: string;
+  sessionsScanned: number;
+  totalProposals: number;
+  pending: Proposal[];
+  adopted: AdoptedOutcome[];
+  rejected: RejectedOutcome[];
+  skipped: SkippedOutcome[];
+}
+
+export function checkpointPathFor(stateFile: string): string {
+  const resolved = path.resolve(expandHome(stateFile));
+  return path.join(path.dirname(resolved), "pi-retro-checkpoint.json");
+}
+
+export function loadCheckpoint(stateFile: string): RetroCheckpoint | null {
+  const file = checkpointPathFor(stateFile);
+  if (!fs.existsSync(file)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as RetroCheckpoint;
+    if (parsed && parsed.version === 1 && Array.isArray(parsed.pending)) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCheckpoint(stateFile: string, checkpoint: RetroCheckpoint): void {
+  const file = checkpointPathFor(stateFile);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(checkpoint, null, 2) + "\n", "utf8");
+}
+
+export function clearCheckpoint(stateFile: string): void {
+  try {
+    fs.rmSync(checkpointPathFor(stateFile));
+  } catch {
+    // already gone
+  }
 }
 
 export interface RetroRunResult {
@@ -471,13 +536,35 @@ export async function runRetro(
   options: RetroRunOptions = {},
 ): Promise<RetroRunResult> {
   const dryRun = Boolean(options.dryRun);
-  const llm = options.llm ?? createFetchLlmClient();
-  const nowIso = options.nowIso ?? new Date().toISOString();
+  const llm = options.llm ?? createFetchLlmClient(fetch, options.authResolver);
+  const signal = options.signal;
+  const throwIfAborted = () => signal?.throwIfAborted();
+
+  const callDurations: number[] = [];
+  const emit = (p: Omit<RetroProgress, "avgCallMs">) => {
+    if (!options.onProgress) {
+      return;
+    }
+    const avgCallMs = callDurations.length
+      ? Math.round(callDurations.reduce((a, b) => a + b, 0) / callDurations.length)
+      : undefined;
+    options.onProgress({ ...p, avgCallMs });
+  };
 
   ensureGitRepo(config.harnessRepo);
   if (!dryRun) {
     assertCleanWorkingTree(config.harnessRepo);
   }
+
+  const checkpoint = dryRun ? null : loadCheckpoint(config.stateFile);
+  const maxSteps = 2 + (checkpoint ? checkpoint.totalProposals : config.maxProposalsPerRun);
+  emit({
+    phase: "collect",
+    label: checkpoint ? "collecting sessions (resume)" : "collecting sessions",
+    step: 0,
+    totalSteps: maxSteps,
+    remainingCalls: checkpoint ? checkpoint.pending.length : 1 + config.maxProposalsPerRun,
+  });
 
   const state = loadState(config.stateFile);
   const { digests, processedMap } = collectSessions({
@@ -487,7 +574,7 @@ export async function runRetro(
     maxExcerptChars: config.maxExcerptChars,
   });
 
-  if (digests.length === 0) {
+  if (!checkpoint && digests.length === 0) {
     const base = {
       dryRun,
       sessionsScanned: 0,
@@ -499,8 +586,14 @@ export async function runRetro(
     return { ...base, summary: formatRetroSummary(base) };
   }
 
+  emit({
+    phase: "history",
+    label: "loading harness history",
+    step: 0,
+    totalSteps: maxSteps,
+    remainingCalls: checkpoint ? checkpoint.pending.length : 1 + config.maxProposalsPerRun,
+  });
   const history = loadHarnessHistory(config.harnessRepo, config.maxHistoryChars);
-  const initialTree = readHarnessTree(config.harnessRepo);
   const sessionDigestsText = formatSessionDigests(digests);
   const recentSessionsForHistory = collectRecentSessionsForHistoryCheck(
     config.sessionsDir,
@@ -508,24 +601,122 @@ export async function runRetro(
     config.maxExcerptChars,
   );
 
-  const proposerPrompt = buildProposerPrompt({
-    harnessTreeText: formatHarnessTree(initialTree),
-    gitHistory: history.gitHistory,
-    decisions: history.decisions,
-    sessionDigestsText,
-    maxProposals: config.maxProposalsPerRun,
-    agentsMdTokens: getFileTokens(initialTree, "AGENTS.md"),
-    maxAgentsMdTokens: config.maxAgentsMdTokens,
-  });
+  let nowIso: string;
+  let proposals: Proposal[];
+  let totalProposals: number;
+  let sessionsScanned: number;
+  let adopted: AdoptedOutcome[];
+  let rejected: RejectedOutcome[];
+  let skipped: SkippedOutcome[];
+  let completedBefore: number;
 
-  const rawProposals = await llm.complete(config.proposer, proposerPrompt);
-  const proposals = parseProposals(rawProposals, config.maxProposalsPerRun);
+  if (checkpoint) {
+    nowIso = checkpoint.nowIso;
+    proposals = checkpoint.pending;
+    totalProposals = checkpoint.totalProposals;
+    sessionsScanned = checkpoint.sessionsScanned;
+    adopted = checkpoint.adopted;
+    rejected = checkpoint.rejected;
+    skipped = checkpoint.skipped;
+    completedBefore = totalProposals - proposals.length;
+    emit({
+      phase: "propose",
+      label: `resuming — ${proposals.length} proposal(s) pending`,
+      step: 1 + completedBefore,
+      totalSteps: maxSteps,
+      remainingCalls: proposals.length,
+    });
+  } else {
+    throwIfAborted();
+    const initialTree = readHarnessTree(config.harnessRepo);
+    const proposerPrompt = buildProposerPrompt({
+      harnessTreeText: formatHarnessTree(initialTree),
+      gitHistory: history.gitHistory,
+      decisions: history.decisions,
+      sessionDigestsText,
+      maxProposals: config.maxProposalsPerRun,
+      agentsMdTokens: getFileTokens(initialTree, "AGENTS.md"),
+      maxAgentsMdTokens: config.maxAgentsMdTokens,
+    });
 
-  const adopted: AdoptedOutcome[] = [];
-  const rejected: RejectedOutcome[] = [];
-  const skipped: SkippedOutcome[] = [];
+    emit({
+      phase: "propose",
+      label: "proposer thinking",
+      step: 1,
+      totalSteps: maxSteps,
+      remainingCalls: 1 + config.maxProposalsPerRun,
+      timeoutMs: config.proposer.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
+    });
+    const proposerStart = Date.now();
+    const rawProposals = await llm.complete(config.proposer, proposerPrompt, signal);
+    callDurations.push(Date.now() - proposerStart);
+    try {
+      proposals = parseProposals(rawProposals, config.maxProposalsPerRun);
+    } catch (err) {
+      // One repair retry: feed the malformed reply back and demand strict JSON.
+      throwIfAborted();
+      emit({
+        phase: "propose",
+        label: "proposer retry (invalid JSON)",
+        step: 1,
+        totalSteps: maxSteps,
+        remainingCalls: 1 + config.maxProposalsPerRun,
+        timeoutMs: config.proposer.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
+      });
+      const repairPrompt: LlmPrompt = {
+        system: proposerPrompt.system,
+        user: [
+          `Your previous reply was not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+          "Return the corrected reply as ONLY a strict JSON array per the schema. Escape every double quote and newline inside string values (use \\\" and \\n). No markdown fences, no commentary.",
+          "",
+          "Previous reply:",
+          rawProposals,
+        ].join("\n"),
+      };
+      const retryStart = Date.now();
+      const repairedRaw = await llm.complete(config.proposer, repairPrompt, signal);
+      callDurations.push(Date.now() - retryStart);
+      proposals = parseProposals(repairedRaw, config.maxProposalsPerRun);
+    }
 
-  for (const proposal of proposals) {
+    nowIso = options.nowIso ?? new Date().toISOString();
+    totalProposals = proposals.length;
+    sessionsScanned = digests.length;
+    adopted = [];
+    rejected = [];
+    skipped = [];
+    completedBefore = 0;
+    if (!dryRun && proposals.length > 0) {
+      saveCheckpoint(config.stateFile, {
+        version: 1,
+        nowIso,
+        sessionsScanned,
+        totalProposals,
+        pending: proposals,
+        adopted,
+        rejected,
+        skipped,
+      });
+    }
+  }
+
+  const persistProgress = (nextIndex: number) => {
+    if (!dryRun) {
+      saveCheckpoint(config.stateFile, {
+        version: 1,
+        nowIso,
+        sessionsScanned,
+        totalProposals,
+        pending: proposals.slice(nextIndex),
+        adopted,
+        rejected,
+        skipped,
+      });
+    }
+  };
+
+  for (const [proposalIndex, proposal] of proposals.entries()) {
+    throwIfAborted();
     // 1. Pre-check scope safety before calling Judge or touching disk (fail-closed)
     let normalizedPath: string;
     try {
@@ -541,6 +732,7 @@ export async function runRetro(
         title: proposal.title,
         reason: `Unsafe path rejected: ${err instanceof Error ? err.message : String(err)}`,
       });
+      persistProgress(proposalIndex + 1);
       continue;
     }
 
@@ -566,6 +758,7 @@ export async function runRetro(
         title: safeProposal.title,
         reason: `Exceeds maxAgentsMdTokens budget (~${afterTokens} > ${config.maxAgentsMdTokens} est. tokens). Tighten wording, prune older rules, or move details to skills/.`,
       });
+      persistProgress(proposalIndex + 1);
       continue;
     }
 
@@ -589,15 +782,29 @@ export async function runRetro(
         decisions: currentHistory.decisions,
         sessionDigestsText,
       });
-      const rawVerdict = await llm.complete(config.judge, judgePrompt);
+      emit({
+        phase: "judge",
+        label: `judging ${completedBefore + proposalIndex + 1}/${totalProposals}`,
+        step: 2 + completedBefore + proposalIndex,
+        totalSteps: 2 + totalProposals,
+        remainingCalls: proposals.length - proposalIndex,
+        timeoutMs: config.judge.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
+      });
+      const judgeStart = Date.now();
+      const rawVerdict = await llm.complete(config.judge, judgePrompt, signal);
+      callDurations.push(Date.now() - judgeStart);
       verdict = parseJudgeVerdict(rawVerdict);
     } catch (err) {
+      if (signal?.aborted) {
+        throw err;
+      }
       skipped.push({
         id: safeProposal.id,
         path: safeProposal.path,
         title: safeProposal.title,
         reason: `Judge failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
       });
+      persistProgress(proposalIndex + 1);
       continue;
     }
 
@@ -677,19 +884,29 @@ export async function runRetro(
         decisionSha,
       });
     }
+    persistProgress(proposalIndex + 1);
   }
+
+  emit({
+    phase: "apply",
+    label: dryRun ? "summarizing dry-run" : "saving state",
+    step: 2 + totalProposals,
+    totalSteps: 2 + totalProposals,
+    remainingCalls: 0,
+  });
 
   if (!dryRun) {
     saveState(config.stateFile, {
       lastRunIso: nowIso,
       processedSessions: processedMap,
     });
+    clearCheckpoint(config.stateFile);
   }
 
   const base = {
     dryRun,
-    sessionsScanned: digests.length,
-    proposalsReceived: proposals.length,
+    sessionsScanned,
+    proposalsReceived: totalProposals,
     adopted,
     rejected,
     skipped,

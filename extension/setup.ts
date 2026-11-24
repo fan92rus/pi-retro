@@ -82,6 +82,7 @@ export function modelConfigFromRegistry(model: PiRegistryModel): ModelConfig {
     provider,
     baseUrl,
     model: model.id.trim(),
+    piProvider: model.provider.trim(),
   };
 
   if (known?.apiKeyEnv) {

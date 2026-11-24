@@ -9,7 +9,8 @@ import {
   type ModelConfig,
 } from "./config.ts";
 import { getRecentCommits, revertCommit } from "./git.ts";
-import { runRetro } from "./retro.ts";
+import { resolveApiKey, type PiAuthResolver } from "./llm.ts";
+import { runRetro, loadCheckpoint, clearCheckpoint, type RetroProgress, type RetroRunResult } from "./retro.ts";
 import {
   DEFAULT_HARNESS_REPO,
   defaultAgentsSymlinkPath,
@@ -25,17 +26,45 @@ export interface PiResourcesDiscoverResult {
   promptPaths?: string[];
 }
 
+export interface PiTuiLike {
+  requestRender(): void;
+}
+
+export interface PiKeybindingsLike {
+  matches(data: string, id: string): boolean;
+}
+
+export interface PiCustomComponentLike {
+  render(width: number): string[];
+  handleInput(data: string): void;
+  invalidate(): void;
+}
+
 export interface PiUI {
   notify(message: string, level?: "info" | "warning" | "error"): void;
+  setStatus?(key: string, text: string | undefined): void;
+  /** Replaces the editor (blocking new input) until done() is called; undefined in non-TUI modes. */
+  custom?(factory: (tui: PiTuiLike, theme: unknown, keybindings: PiKeybindingsLike, done: (value?: unknown) => void) => PiCustomComponentLike): Promise<unknown> | undefined;
   input?(prompt: string, placeholder?: string, opts?: { initialValue?: string }): Promise<string | undefined>;
   select?(prompt: string, options: string[]): Promise<string | undefined>;
   confirm?(title: string, message: string): Promise<boolean>;
+}
+
+export interface PiResolvedRequestAuth {
+  ok: boolean;
+  apiKey?: string;
+  headers?: Record<string, string>;
+  baseUrl?: string;
+  error?: string;
 }
 
 export interface PiModelRegistry {
   getAvailable?(): PiRegistryModel[];
   getAll?(): PiRegistryModel[];
   refresh?(): Promise<void> | void;
+  find?(provider: string, modelId: string): unknown;
+  getApiKeyAndHeaders?(model: unknown): Promise<PiResolvedRequestAuth>;
+  getApiKeyForProvider?(provider: string): Promise<string | undefined>;
 }
 
 export interface PiCommandContext {
@@ -76,6 +105,59 @@ export interface PiExtensionAPI {
 const CUSTOM_MODEL_OPTION = "Custom / enter manually…";
 
 /**
+ * Resolve request-time credentials through pi's own model registry (auth.json,
+ * models.json, provider env) so models picked from /model work without copying
+ * keys into the pi-retro config. Keys are used in-memory only, never logged.
+ */
+export function createPiAuthResolver(registry?: PiModelRegistry): PiAuthResolver | undefined {
+  if (!registry || (!registry.getApiKeyForProvider && !registry.getApiKeyAndHeaders)) {
+    return undefined;
+  }
+  return async (model) => {
+    let providerId = model.piProvider;
+    if (!providerId && registry.getAvailable) {
+      // Configs written before piProvider existed: match registry by model id + baseUrl.
+      const targetId = model.model.toLowerCase();
+      const targetBase = model.baseUrl.replace(/\/+$/, "");
+      const match = registry
+        .getAvailable()
+        .find(
+          (m) =>
+            m.id.toLowerCase() === targetId &&
+            (m.baseUrl ?? "").replace(/\/+$/, "") === targetBase,
+        );
+      providerId = match?.provider;
+    }
+    if (!providerId) {
+      return undefined;
+    }
+
+    if (registry.find && registry.getApiKeyAndHeaders) {
+      const found = registry.find(providerId, model.model);
+      if (found) {
+        const auth = await registry.getApiKeyAndHeaders(found);
+        if (!auth.ok) {
+          if (resolveApiKey(model)) {
+            return undefined; // explicit config credentials available
+          }
+          throw new Error(
+            `No pi credentials for provider "${providerId}": ${auth.error ?? "not configured"}. Run /login for that provider or set proposer/judge apiKeyEnv in pi-retro config.`,
+          );
+        }
+        return { apiKey: auth.apiKey, headers: auth.headers, baseUrl: auth.baseUrl };
+      }
+    }
+    if (registry.getApiKeyForProvider) {
+      const apiKey = await registry.getApiKeyForProvider(providerId);
+      if (apiKey) {
+        return { apiKey };
+      }
+    }
+    return undefined;
+  };
+}
+
+/**
  * pi's ui.input shows no default value (its 2nd arg is an ignored placeholder),
  * and Enter on an empty field submits "". Show the default in the title, prefill
  * the field, and treat an empty submit as accepting the default. Only an explicit
@@ -99,11 +181,12 @@ export async function inputWithDefault(
 
 const USAGE = [
   "Usage:",
-  "  /retro              Run improvement loop on new sessions",
+  "  /retro              Run improvement loop (blocks input; Esc stops & saves, /retro resumes)",
   "  /retro setup        Interactive setup (pick models from list, harness repo, optional git remote)",
   "  /retro dry-run      Run Collect -> Propose -> Judge without committing",
-  "  /retro status       Show harness repo, models, last run, and recent commits",
+  "  /retro status       Show harness repo, models, last run, checkpoint, and recent commits",
   "  /retro revert <sha> Revert a harness commit and reload pi",
+  "  /retro discard      Drop the saved checkpoint of an interrupted run",
 ].join("\n");
 
 async function loadRegistryModels(ctx: PiCommandContext): Promise<PiRegistryModel[]> {
@@ -397,6 +480,20 @@ export async function handleConfigureTool(
   ].join("\n");
 }
 
+export function formatRetroStatus(p: RetroProgress, elapsedMs: number): string {
+  const elapsed = Math.floor(elapsedMs / 1000);
+  const parts = [`retro ${p.step}/${p.totalSteps}`, p.label, `${elapsed}s`];
+  if (p.remainingCalls > 0) {
+    if (p.avgCallMs !== undefined) {
+      const eta = Math.max(0, Math.round((p.remainingCalls * p.avgCallMs - elapsedMs) / 1000));
+      parts.push(`~${eta}s left`);
+    } else if (p.timeoutMs !== undefined) {
+      parts.push(`max ${Math.round(p.timeoutMs / 1000)}s/call`);
+    }
+  }
+  return parts.join(" · ");
+}
+
 export async function handleRetroCommand(
   rawArgs: string,
   ctx: PiCommandContext,
@@ -430,6 +527,7 @@ export async function handleRetroCommand(
   if (subcommand === "status") {
     try {
       const state = loadState(config.stateFile);
+      const checkpoint = loadCheckpoint(config.stateFile);
       const commits = getRecentCommits(config.harnessRepo, 5);
       const commitLines =
         commits.length > 0
@@ -442,6 +540,7 @@ export async function handleRetroCommand(
         `Judge: ${config.judge.provider}/${config.judge.model}`,
         `AGENTS.md token budget: ${config.maxAgentsMdTokens} est. tokens (history check: last ${config.maxHistoryCheckSessions} sessions)`,
         `Last run: ${state.lastRunIso ?? "never"}`,
+        `Interrupted run: ${checkpoint ? `${checkpoint.pending.length}/${checkpoint.totalProposals} proposal(s) pending — /retro resumes, /retro discard drops` : "none"}`,
         "Recent harness commits:",
         ...commitLines,
       ].join("\n");
@@ -478,20 +577,131 @@ export async function handleRetroCommand(
     }
   }
 
+  if (subcommand === "discard") {
+    clearCheckpoint(config.stateFile);
+    ctx.ui.notify("Discarded the saved retro checkpoint. Next /retro starts fresh.", "info");
+    return;
+  }
+
   if (subcommand === "" || subcommand === "dry-run") {
     const dryRun = subcommand === "dry-run";
+    const checkpoint = dryRun ? null : loadCheckpoint(config.stateFile);
+    if (checkpoint) {
+      ctx.ui.notify(
+        `Resuming interrupted retro: ${checkpoint.pending.length}/${checkpoint.totalProposals} proposal(s) pending.`,
+        "info",
+      );
+    }
+
+    const controller = new AbortController();
+    let progress: RetroProgress | undefined;
+    let phaseStart = Date.now();
+    let requestRender: (() => void) | undefined;
+    let closeCustom: ((value?: unknown) => void) | undefined;
+    let result: RetroRunResult | undefined;
+    let runError: unknown;
+
+    const modelLabel = (m: ModelConfig) => `${m.piProvider ? `${m.piProvider}/` : ""}${m.model}`;
+    const renderLines = (width: number): string[] => {
+      const lines = [
+        `pi-retro${dryRun ? " (dry-run)" : ""}${checkpoint ? " (resumed)" : ""} — Esc: stop & save progress`,
+        progress ? formatRetroStatus(progress, Date.now() - phaseStart) : "starting…",
+        `Proposer: ${modelLabel(config.proposer)}${progress?.phase === "propose" ? "  <- thinking" : ""}`,
+        `Judge: ${modelLabel(config.judge)}${progress?.phase === "judge" ? "  <- thinking" : ""}`,
+      ];
+      return lines.map((l) => (l.length > width ? `${l.slice(0, Math.max(0, width - 1))}…` : l));
+    };
+    const renderFallbackStatus = () => {
+      if (progress) {
+        ctx.ui.setStatus?.("pi-retro", formatRetroStatus(progress, Date.now() - phaseStart));
+      }
+    };
+
+    const runPromise = runRetro(config, {
+      dryRun,
+      authResolver: createPiAuthResolver(ctx.modelRegistry),
+      signal: controller.signal,
+      onProgress: (p) => {
+        progress = p;
+        phaseStart = Date.now();
+        if (requestRender) {
+          requestRender();
+        } else {
+          renderFallbackStatus();
+        }
+      },
+    }).then(
+      (r) => {
+        result = r;
+      },
+      (e) => {
+        runError = e;
+      },
+    ).finally(() => {
+      closeCustom?.();
+    });
+
+    // TUI: blocking progress screen (replaces the editor) until the run settles.
+    // Other modes: fall back to the footer status line.
+    let customPromise: Promise<unknown> | undefined;
+    if (ctx.ui.custom) {
+      customPromise = ctx.ui.custom((tui, _theme, keybindings, done) => {
+        closeCustom = done;
+        requestRender = () => tui.requestRender();
+        return {
+          render: renderLines,
+          handleInput: (data: string) => {
+            if (keybindings.matches(data, "tui.select.cancel")) {
+              controller.abort();
+            }
+          },
+          invalidate() {},
+        };
+      });
+    } else {
+      ctx.ui.setStatus?.("pi-retro", dryRun ? "retro: starting dry-run…" : "retro: starting…");
+    }
+
+    const timer = setInterval(() => {
+      if (requestRender) {
+        requestRender();
+      } else {
+        renderFallbackStatus();
+      }
+    }, 1000);
+
     try {
-      const result = await runRetro(config, { dryRun });
+      if (customPromise !== undefined) {
+        await customPromise;
+      } else {
+        await runPromise;
+      }
+    } finally {
+      clearInterval(timer);
+      ctx.ui.setStatus?.("pi-retro", undefined);
+    }
+
+    if (runError) {
+      if (controller.signal.aborted) {
+        ctx.ui.notify(
+          dryRun
+            ? "pi-retro dry-run stopped."
+            : "pi-retro stopped — progress saved. Run /retro to resume, or /retro discard to drop it.",
+          "info",
+        );
+      } else {
+        ctx.ui.notify(
+          `pi-retro failed: ${runError instanceof Error ? runError.message : String(runError)}`,
+          "error",
+        );
+      }
+      return;
+    }
+    if (result) {
       ctx.ui.notify(result.summary, "info");
       if (!dryRun && result.adopted.length > 0) {
         await ctx.reload();
-        return;
       }
-    } catch (err) {
-      ctx.ui.notify(
-        `pi-retro failed: ${err instanceof Error ? err.message : String(err)}`,
-        "error",
-      );
     }
     return;
   }
@@ -548,6 +758,7 @@ export default function piRetroExtension(pi: PiExtensionAPI): void {
               provider: { type: "string", enum: ["openai-compatible", "anthropic"] },
               baseUrl: { type: "string" },
               model: { type: "string" },
+              piProvider: { type: "string", description: "pi provider id from the /model list; lets pi resolve stored credentials" },
               apiKeyEnv: { type: "string" },
             },
           },
@@ -559,6 +770,7 @@ export default function piRetroExtension(pi: PiExtensionAPI): void {
               provider: { type: "string", enum: ["openai-compatible", "anthropic"] },
               baseUrl: { type: "string" },
               model: { type: "string" },
+              piProvider: { type: "string", description: "pi provider id from the /model list; lets pi resolve stored credentials" },
               apiKeyEnv: { type: "string" },
             },
           },

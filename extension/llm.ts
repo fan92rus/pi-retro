@@ -1,4 +1,5 @@
 import type { ModelConfig } from "./config.ts";
+import { scrubSecrets } from "./scrub.ts";
 
 export interface LlmPrompt {
   system: string;
@@ -6,8 +7,17 @@ export interface LlmPrompt {
 }
 
 export interface LlmClient {
-  complete(model: ModelConfig, prompt: LlmPrompt): Promise<string>;
+  complete(model: ModelConfig, prompt: LlmPrompt, signal?: AbortSignal): Promise<string>;
 }
+
+/** Request-time credentials resolved by the host (pi) for a model's pi provider. */
+export interface PiRequestAuth {
+  apiKey?: string;
+  headers?: Record<string, string>;
+  baseUrl?: string;
+}
+
+export type PiAuthResolver = (model: ModelConfig) => Promise<PiRequestAuth | undefined>;
 
 export function resolveApiKey(model: ModelConfig): string | undefined {
   if (model.apiKey && model.apiKey.length > 0) {
@@ -92,19 +102,28 @@ function extractAnthropicContent(data: unknown): string {
 
 export const DEFAULT_LLM_TIMEOUT_MS = 120_000;
 
-export function createFetchLlmClient(fetchImpl: typeof fetch = fetch): LlmClient {
+export function createFetchLlmClient(
+  fetchImpl: typeof fetch = fetch,
+  authResolver?: PiAuthResolver,
+): LlmClient {
   return {
-    async complete(model: ModelConfig, prompt: LlmPrompt): Promise<string> {
-      const apiKey = resolveApiKey(model);
+    async complete(model: ModelConfig, prompt: LlmPrompt, externalSignal?: AbortSignal): Promise<string> {
+      // Explicit config credentials win; otherwise fall back to pi's resolved
+      // provider auth (auth.json / models.json / env). Keys are never logged.
+      const piAuth = authResolver ? await authResolver(model) : undefined;
+      const apiKey = resolveApiKey(model) ?? piAuth?.apiKey;
+      const baseUrl = piAuth?.baseUrl?.trim() || model.baseUrl;
       const maxTokens = model.maxTokens ?? 4096;
       const temperature = model.temperature ?? 0.2;
       const timeoutMs = model.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS;
-      const signal = AbortSignal.timeout(timeoutMs);
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const signal = externalSignal ? AbortSignal.any([timeoutSignal, externalSignal]) : timeoutSignal;
 
       if (model.provider === "openai-compatible") {
-        const url = buildOpenAiUrl(model.baseUrl);
+        const url = buildOpenAiUrl(baseUrl);
         const headers: Record<string, string> = {
           "Content-Type": "application/json",
+          ...piAuth?.headers,
         };
         if (apiKey) {
           headers.Authorization = `Bearer ${apiKey}`;
@@ -137,10 +156,11 @@ export function createFetchLlmClient(fetchImpl: typeof fetch = fetch): LlmClient
       }
 
       if (model.provider === "anthropic") {
-        const url = buildAnthropicUrl(model.baseUrl);
+        const url = buildAnthropicUrl(baseUrl);
         const headers: Record<string, string> = {
           "Content-Type": "application/json",
           "anthropic-version": "2023-06-01",
+          ...piAuth?.headers,
         };
         if (apiKey) {
           headers["x-api-key"] = apiKey;
@@ -177,6 +197,8 @@ export function createFetchLlmClient(fetchImpl: typeof fetch = fetch): LlmClient
 
 /**
  * Extracts and parses a JSON payload from raw LLM text (supports raw JSON or ```json fenced blocks).
+ * Tolerates common model slips: prose around the JSON, trailing commas, and // or /* comments.
+ * On failure, throws a descriptive error with a scrubbed snippet around the parse position.
  */
 export function extractJson(rawText: string): unknown {
   const trimmed = rawText.trim();
@@ -184,38 +206,133 @@ export function extractJson(rawText: string): unknown {
     throw new Error("Empty LLM response.");
   }
 
-  // Try direct parse first
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    // Fall through to fence/substring extraction
-  }
-
+  const candidates: string[] = [trimmed];
   const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenceMatch && fenceMatch[1]) {
-    try {
-      return JSON.parse(fenceMatch[1].trim());
-    } catch {
-      // Fall through
+    candidates.push(fenceMatch[1].trim());
+  }
+  const balanced = extractBalancedJson(trimmed);
+  if (balanced && !candidates.includes(balanced)) {
+    candidates.push(balanced);
+  }
+
+  let lastError: { message: string; text: string } | undefined;
+  for (const candidate of candidates) {
+    const variants = [candidate];
+    const repaired = repairJson(candidate);
+    if (repaired !== candidate) {
+      variants.push(repaired);
+    }
+    for (const variant of variants) {
+      try {
+        return JSON.parse(variant);
+      } catch (err) {
+        lastError = {
+          message: err instanceof Error ? err.message : String(err),
+          text: variant,
+        };
+      }
     }
   }
 
-  const firstObj = trimmed.indexOf("{");
-  const firstArr = trimmed.indexOf("[");
-  let start = -1;
-  let end = -1;
-
-  if (firstArr !== -1 && (firstObj === -1 || firstArr < firstObj)) {
-    start = firstArr;
-    end = trimmed.lastIndexOf("]");
-  } else if (firstObj !== -1) {
-    start = firstObj;
-    end = trimmed.lastIndexOf("}");
+  const message = scrubSecrets(lastError?.message ?? "no JSON found");
+  let detail = "";
+  if (lastError) {
+    const posMatch = message.match(/position (\d+)/);
+    const pos = posMatch ? Number(posMatch[1]) : 0;
+    const snippet = lastError.text.slice(Math.max(0, pos - 80), pos + 160).replace(/\s+/g, " ");
+    detail = ` Near: …${scrubSecrets(snippet)}…`;
   }
+  throw new Error(`Could not parse LLM JSON (${message}).${detail}`);
+}
 
-  if (start !== -1 && end > start) {
-    return JSON.parse(trimmed.slice(start, end + 1));
+/** String-aware scan for the first complete top-level object/array (ignores prose around it). */
+function extractBalancedJson(text: string): string | undefined {
+  const start = text.search(/[{[]/);
+  if (start === -1) {
+    return undefined;
   }
+  const open = text[start];
+  const close = open === "{" ? "}" : "]";
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === open) {
+      depth++;
+    } else if (ch === close) {
+      depth--;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
+      }
+    }
+  }
+  return undefined;
+}
 
-  throw new Error("Could not extract valid JSON from LLM response.");
+/** Removes trailing commas and // or /* comments outside string literals. */
+function repairJson(text: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") {
+        i++;
+      }
+      if (i < text.length) {
+        out += "\n";
+      }
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) {
+        i++;
+      }
+      i++;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j] ?? "")) {
+        j++;
+      }
+      if (text[j] === "}" || text[j] === "]") {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
 }

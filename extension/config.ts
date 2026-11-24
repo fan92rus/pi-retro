@@ -8,6 +8,8 @@ export interface ModelConfig {
   provider: LlmProvider;
   baseUrl: string;
   model: string;
+  /** pi provider id (e.g. "qwen-token-plan"); lets pi resolve stored credentials at request time. */
+  piProvider?: string;
   apiKeyEnv?: string;
   apiKey?: string;
   maxTokens?: number;
@@ -80,6 +82,13 @@ function validateModelConfig(raw: unknown, label: string): ModelConfig {
     baseUrl: raw.baseUrl.trim(),
     model: raw.model.trim(),
   };
+
+  if (raw.piProvider !== undefined) {
+    if (typeof raw.piProvider !== "string" || raw.piProvider.trim().length === 0) {
+      throw new Error(`Invalid ${label}.piProvider: expected a non-empty string when provided.`);
+    }
+    config.piProvider = raw.piProvider.trim();
+  }
 
   if (raw.apiKeyEnv !== undefined) {
     if (typeof raw.apiKeyEnv !== "string" || raw.apiKeyEnv.trim().length === 0) {
