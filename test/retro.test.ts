@@ -9,6 +9,7 @@ import { getRecentCommits } from "../extension/git.ts";
 import piRetroExtension, {
   handleConfigureTool,
   handleRetroCommand,
+  inputWithDefault,
   type PiCommandContext,
   type PiExtensionAPI,
 } from "../extension/index.ts";
@@ -81,18 +82,16 @@ function setupFixture(): {
   return { rootDir, harnessRepo, sessionsDir, stateFile, configPath, config };
 }
 
-test("validateConfig rejects identical proposer and judge models and invalid timeoutMs", () => {
-  assert.throws(
-    () =>
-      validateConfig({
-        harnessRepo: "/tmp/h",
-        sessionsDir: "/tmp/s",
-        stateFile: "/tmp/st.json",
-        proposer: { provider: "openai-compatible", baseUrl: "http://localhost:1234/v1", model: "same-model" },
-        judge: { provider: "openai-compatible", baseUrl: "http://localhost:1234/v1", model: "same-model" },
-      }),
-    /different models/,
-  );
+test("validateConfig accepts identical proposer and judge models and rejects invalid timeoutMs", () => {
+  const cfg = validateConfig({
+    harnessRepo: "/tmp/h",
+    sessionsDir: "/tmp/s",
+    stateFile: "/tmp/st.json",
+    proposer: { provider: "openai-compatible", baseUrl: "http://localhost:1234/v1", model: "same-model" },
+    judge: { provider: "openai-compatible", baseUrl: "http://localhost:1234/v1", model: "same-model" },
+  });
+  assert.equal(cfg.proposer.model, "same-model");
+  assert.equal(cfg.judge.model, "same-model");
 
   assert.throws(
     () =>
@@ -105,6 +104,27 @@ test("validateConfig rejects identical proposer and judge models and invalid tim
       }),
     /timeoutMs/,
   );
+});
+
+test("validateConfig defaults harnessRepo next to the config file", () => {
+  const base = {
+    sessionsDir: "/tmp/s",
+    stateFile: "/tmp/st.json",
+    proposer: { provider: "openai-compatible", baseUrl: "http://localhost:1234/v1", model: "m1" },
+    judge: { provider: "openai-compatible", baseUrl: "http://localhost:1234/v1", model: "m1" },
+  };
+
+  const withPath = validateConfig(base, "/tmp/cfg/pi-retro.json");
+  assert.equal(withPath.harnessRepo, path.resolve("/tmp/cfg/pi-retro-harness"));
+
+  const withoutPath = validateConfig(base);
+  assert.equal(
+    withoutPath.harnessRepo,
+    path.join(os.homedir(), ".pi", "agent", "pi-retro-harness"),
+  );
+
+  const explicit = validateConfig({ ...base, harnessRepo: "/tmp/custom-harness" }, "/tmp/cfg/pi-retro.json");
+  assert.equal(explicit.harnessRepo, path.resolve("/tmp/custom-harness"));
 });
 
 test("runRetro refuses dirty harness working tree on real run, but allows dry-run", async () => {
@@ -481,7 +501,27 @@ test("/retro setup configures harness repo, remote, config, AGENTS.md symlink, a
   }
 });
 
-test("/retro setup picks proposer and judge from ctx.modelRegistry (excluding proposer from judge list)", async () => {
+test("inputWithDefault shows and prefills the default, accepts empty submit, cancels on undefined", async () => {
+  const calls: Array<{ prompt: string; placeholder?: string; opts?: { initialValue?: string } }> = [];
+  const emptySubmitUi = {
+    async input(prompt: string, placeholder?: string, opts?: { initialValue?: string }) {
+      calls.push({ prompt, placeholder, opts });
+      return "";
+    },
+  };
+  const value = await inputWithDefault(emptySubmitUi, "Harness git repo path", "~/.pi/agent/pi-retro-harness");
+  assert.equal(value, "~/.pi/agent/pi-retro-harness");
+  assert.ok(calls[0]?.prompt.includes("[~/.pi/agent/pi-retro-harness]"));
+  assert.equal(calls[0]?.opts?.initialValue, "~/.pi/agent/pi-retro-harness");
+
+  const cancelUi = { async input() { return undefined; } };
+  assert.equal(await inputWithDefault(cancelUi, "p", "d"), undefined);
+
+  const typedUi = { async input() { return "  /custom/path  "; } };
+  assert.equal(await inputWithDefault(typedUi, "p", "d"), "/custom/path");
+});
+
+test("/retro setup picks proposer and judge from ctx.modelRegistry (same model allowed)", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-retro-picker-"));
   try {
     const harnessDir = path.join(tmpDir, "harness");
@@ -520,10 +560,10 @@ test("/retro setup picks proposer and judge from ctx.modelRegistry (excluding pr
 
     await handleRetroCommand("setup", ctx, configPath, agentsLink);
 
-    // First select had both models + Custom; second select excluded GPT-4.1
+    // Both selects show all models + Custom; picking the same model twice is valid
     assert.equal(seenSelectOptions[0]?.length, 3);
-    assert.equal(seenSelectOptions[1]?.length, 2);
-    assert.ok(seenSelectOptions[1]?.[0]?.includes("claude-sonnet-4-20250514"));
+    assert.equal(seenSelectOptions[1]?.length, 3);
+    assert.ok(seenSelectOptions[1]?.[0]?.includes("gpt-4.1"));
 
     const written = JSON.parse(fs.readFileSync(configPath, "utf8")) as {
       proposer: { provider: string; baseUrl: string; model: string; apiKeyEnv: string };
@@ -533,10 +573,10 @@ test("/retro setup picks proposer and judge from ctx.modelRegistry (excluding pr
     assert.equal(written.proposer.baseUrl, "https://api.openai.com/v1");
     assert.equal(written.proposer.model, "gpt-4.1");
     assert.equal(written.proposer.apiKeyEnv, "OPENAI_API_KEY");
-    assert.equal(written.judge.provider, "anthropic");
-    assert.equal(written.judge.baseUrl, "https://api.anthropic.com");
-    assert.equal(written.judge.model, "claude-sonnet-4-20250514");
-    assert.equal(written.judge.apiKeyEnv, "ANTHROPIC_API_KEY");
+    assert.equal(written.judge.provider, "openai-compatible");
+    assert.equal(written.judge.baseUrl, "https://api.openai.com/v1");
+    assert.equal(written.judge.model, "gpt-4.1");
+    assert.equal(written.judge.apiKeyEnv, "OPENAI_API_KEY");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -2,9 +2,9 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { expandHome, type LlmProvider, type ModelConfig } from "./config.ts";
+import { DEFAULT_HARNESS_REPO, expandHome, type LlmProvider, type ModelConfig } from "./config.ts";
 
-export const DEFAULT_HARNESS_REPO = "~/.pi/agent/pi-retro-harness";
+export { DEFAULT_HARNESS_REPO };
 
 export interface PiRegistryModel {
   provider: string;

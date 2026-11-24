@@ -38,11 +38,11 @@ You can override the config file path with the `PI_RETRO_CONFIG` environment var
 
 | Field | Required | Default | Description |
 |---|---|---|---|
-| `harnessRepo` | Yes | — | Path to the dedicated harness git repository (`~` expanded). |
+| `harnessRepo` | No | `<config-dir>/pi-retro-harness` | Path to the dedicated harness git repository (`~` expanded). Defaults to `pi-retro-harness` next to the config file (e.g. `~/.pi/agent/pi-retro-harness`). |
 | `sessionsDir` | Yes | — | Directory containing Pi v3 `.jsonl` session files (supports nested `<project-dir>/*.jsonl`). |
 | `stateFile` | Yes | — | Path to the JSON cursor file tracking processed sessions (`~` expanded). |
 | `proposer` | Yes | — | Model configuration for proposing harness edits (Model A). |
-| `judge` | Yes | — | Model configuration for gating proposals (Model B). Must differ from `proposer`. |
+| `judge` | Yes | — | Model configuration for gating proposals (Model B). May be the same model as `proposer` — each call is an independent, stateless instance. |
 | `maxProposalsPerRun` | No | `3` | Maximum proposals accepted from the Proposer per `/retro` run (`1`–`20`). |
 | `maxExcerptChars` | No | `500` | Maximum characters kept per turn excerpt in session digests (`>= 50`). |
 | `maxHistoryChars` | No | `60000` | Character budget for full git diff history (`>= 1000`). Above this budget, all commit headers/rationales/stats are kept and full diffs are restricted to the 10 most recent commits plus all revert commits. |

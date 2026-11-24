@@ -11,7 +11,7 @@
   "private": true,
   "keywords": ["pi-package"],
   "pi": {
-    "extensions": ["./extension/index.ts"]
+    "extensions": ["./index.ts"]
   },
   "scripts": {
     "setup": "node scripts/setup.ts",

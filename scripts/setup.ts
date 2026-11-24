@@ -104,7 +104,7 @@ async function runInteractiveSetup(): Promise<void> {
     console.log("pi-retro setup\n");
 
     const configPath = resolveConfigPath();
-    const defaultHarness = path.join(repoRoot, "harness");
+    const defaultHarness = path.join(path.dirname(configPath), "pi-retro-harness");
 
     // 1. Harness repo + optional external git remote
     const harnessInput = await ask(rl, "Harness git repo path", defaultHarness);
@@ -131,22 +131,13 @@ async function runInteractiveSetup(): Promise<void> {
       model: "qwen2.5-coder-32b",
     });
 
-    let judge: ModelConfig;
-    while (true) {
-      judge = await askModelConfig(rl, "Judge Model (Model B, must differ from Proposer)", {
-        provider: proposer.provider,
-        baseUrl: proposer.baseUrl,
-        model: proposer.model === "llama-3.3-70b" ? "claude-sonnet-4-20250514" : "llama-3.3-70b",
-        apiKeyEnv: proposer.apiKeyEnv,
-      });
-
-      const proposerKey = `${proposer.provider}:${proposer.model.toLowerCase()}`;
-      const judgeKey = `${judge.provider}:${judge.model.toLowerCase()}`;
-      if (proposerKey !== judgeKey) {
-        break;
-      }
-      console.log("\nJudge must use a different provider or model than Proposer. Please choose another.");
-    }
+    // Judge may be the same model as proposer: each call is a separate instance.
+    const judge = await askModelConfig(rl, "Judge Model (Model B)", {
+      provider: proposer.provider,
+      baseUrl: proposer.baseUrl,
+      model: proposer.model,
+      apiKeyEnv: proposer.apiKeyEnv,
+    });
 
     // 3. Write config
     const rawConfig = {

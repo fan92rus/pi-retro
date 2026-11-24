@@ -34,6 +34,7 @@ export interface RetroState {
 }
 
 export const DEFAULT_CONFIG_PATH = "~/.pi/agent/pi-retro.json";
+export const DEFAULT_HARNESS_REPO = "~/.pi/agent/pi-retro-harness";
 export const DEFAULT_MAX_PROPOSALS = 3;
 export const DEFAULT_MAX_EXCERPT_CHARS = 500;
 export const DEFAULT_MAX_HISTORY_CHARS = 60_000;
@@ -118,13 +119,20 @@ function validateModelConfig(raw: unknown, label: string): ModelConfig {
   return config;
 }
 
-export function validateConfig(raw: unknown): RetroConfig {
+export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
   if (!isRecord(raw)) {
     throw new Error("Invalid pi-retro config: expected a JSON object.");
   }
 
-  if (typeof raw.harnessRepo !== "string" || raw.harnessRepo.trim().length === 0) {
-    throw new Error("Invalid config.harnessRepo: expected a non-empty path string.");
+  // Default: harness repo lives next to the config file (e.g. ~/.pi/agent/pi-retro-harness).
+  let harnessRepo = configPath
+    ? path.join(path.dirname(path.resolve(expandHome(configPath))), "pi-retro-harness")
+    : DEFAULT_HARNESS_REPO;
+  if (raw.harnessRepo !== undefined) {
+    if (typeof raw.harnessRepo !== "string" || raw.harnessRepo.trim().length === 0) {
+      throw new Error("Invalid config.harnessRepo: expected a non-empty path string.");
+    }
+    harnessRepo = raw.harnessRepo.trim();
   }
   if (typeof raw.sessionsDir !== "string" || raw.sessionsDir.trim().length === 0) {
     throw new Error("Invalid config.sessionsDir: expected a non-empty path string.");
@@ -133,16 +141,10 @@ export function validateConfig(raw: unknown): RetroConfig {
     throw new Error("Invalid config.stateFile: expected a non-empty path string.");
   }
 
+  // Proposer and judge may use the same model: each call is an independent,
+  // stateless request (separate instance), so there is no shared context.
   const proposer = validateModelConfig(raw.proposer, "proposer");
   const judge = validateModelConfig(raw.judge, "judge");
-
-  const proposerKey = `${proposer.provider}:${proposer.model.toLowerCase()}`;
-  const judgeKey = `${judge.provider}:${judge.model.toLowerCase()}`;
-  if (proposerKey === judgeKey) {
-    throw new Error(
-      `Invalid config: proposer and judge must use different models (both are ${proposer.provider}/${proposer.model}).`,
-    );
-  }
 
   let maxProposalsPerRun = DEFAULT_MAX_PROPOSALS;
   if (raw.maxProposalsPerRun !== undefined) {
@@ -209,7 +211,7 @@ export function validateConfig(raw: unknown): RetroConfig {
   }
 
   return {
-    harnessRepo: path.resolve(expandHome(raw.harnessRepo.trim())),
+    harnessRepo: path.resolve(expandHome(harnessRepo)),
     sessionsDir: path.resolve(expandHome(raw.sessionsDir.trim())),
     stateFile: path.resolve(expandHome(raw.stateFile.trim())),
     proposer,
@@ -244,7 +246,7 @@ export function loadConfig(configPath?: string): RetroConfig {
     throw new Error(`Failed to parse pi-retro config at ${resolved}: ${message}`);
   }
 
-  return validateConfig(parsed);
+  return validateConfig(parsed, resolved);
 }
 
 export function loadState(stateFile: string): RetroState {

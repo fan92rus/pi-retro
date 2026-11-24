@@ -4,9 +4,9 @@
 
 Create `~/.pi/agent/pi-retro.json` following [docs/configuration.md](./configuration.md), or point `PI_RETRO_CONFIG` to a custom config file path.
 
-## `Invalid config: proposer and judge must use different models`
+## Can proposer and judge be the same model?
 
-`pi-retro` enforces `proposer !== judge` (comparing `provider:model`) so a model never grades its own proposals. Set a different `model` or a different `provider` for `judge`.
+Yes. Proposer and Judge are independent, stateless API calls (separate instances with their own system prompts), so the same `provider`/`model` may be configured for both. Using a different model for the judge is still a reasonable choice for stronger independence, but it is not required.
 
 ## `pi-retro: no new sessions since last run.`
 

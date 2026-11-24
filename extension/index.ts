@@ -27,7 +27,7 @@ export interface PiResourcesDiscoverResult {
 
 export interface PiUI {
   notify(message: string, level?: "info" | "warning" | "error"): void;
-  input?(prompt: string, defaultValue?: string): Promise<string | undefined>;
+  input?(prompt: string, placeholder?: string, opts?: { initialValue?: string }): Promise<string | undefined>;
   select?(prompt: string, options: string[]): Promise<string | undefined>;
   confirm?(title: string, message: string): Promise<boolean>;
 }
@@ -74,6 +74,28 @@ export interface PiExtensionAPI {
 }
 
 const CUSTOM_MODEL_OPTION = "Custom / enter manually…";
+
+/**
+ * pi's ui.input shows no default value (its 2nd arg is an ignored placeholder),
+ * and Enter on an empty field submits "". Show the default in the title, prefill
+ * the field, and treat an empty submit as accepting the default. Only an explicit
+ * cancel (undefined, e.g. Esc) aborts.
+ */
+export async function inputWithDefault(
+  ui: { input(prompt: string, placeholder?: string, opts?: { initialValue?: string }): Promise<string | undefined> },
+  prompt: string,
+  defaultValue: string,
+): Promise<string | undefined> {
+  const raw = await ui.input(
+    defaultValue ? `${prompt} [${defaultValue}]` : prompt,
+    defaultValue,
+    { initialValue: defaultValue },
+  );
+  if (raw === undefined) {
+    return undefined;
+  }
+  return raw.trim() || defaultValue;
+}
 
 const USAGE = [
   "Usage:",
@@ -128,20 +150,24 @@ async function promptCustomModelInPi(
         ? defaults.baseUrl
         : "http://localhost:1234/v1";
 
-  const baseUrl = (await ui.input(`${label} — base URL`, defaultBaseUrl))?.trim();
-  if (!baseUrl) {
+  const baseUrl = await inputWithDefault(ui, `${label} — base URL`, defaultBaseUrl);
+  if (baseUrl === undefined) {
     return null;
   }
 
-  const model = (await ui.input(`${label} — model name`, defaults.model))?.trim();
-  if (!model) {
+  const model = await inputWithDefault(ui, `${label} — model name`, defaults.model);
+  if (model === undefined) {
     return null;
   }
 
   const defaultEnv =
     defaults.apiKeyEnv ?? (providerChoice === "anthropic" ? "ANTHROPIC_API_KEY" : "");
   const apiKeyEnv = (
-    await ui.input(`${label} — API key env var (leave blank if local/none)`, defaultEnv)
+    await ui.input(
+      `${label} — API key env var${defaultEnv ? ` [${defaultEnv}]` : ""} (leave blank if local/none)`,
+      defaultEnv,
+      { initialValue: defaultEnv },
+    )
   )?.trim();
 
   const cfg: ModelConfig = {
@@ -165,24 +191,11 @@ async function pickModelInPi(
     model: string;
     apiKeyEnv?: string;
   },
-  excludeModel?: ModelConfig,
 ): Promise<ModelConfig | null> {
-  const excludeKey = excludeModel
-    ? `${excludeModel.provider}:${excludeModel.model.toLowerCase()}`
-    : null;
-
-  const filtered = registryModels.filter((m) => {
-    if (!excludeKey) {
-      return true;
-    }
-    const cfg = modelConfigFromRegistry(m);
-    return `${cfg.provider}:${cfg.model.toLowerCase()}` !== excludeKey;
-  });
-
-  if (filtered.length > 0) {
+  if (registryModels.length > 0) {
     const optionToModel = new Map<string, PiRegistryModel>();
     const options: string[] = [];
-    for (const m of filtered) {
+    for (const m of registryModels) {
       const option = formatRegistryModelOption(m);
       if (!optionToModel.has(option)) {
         optionToModel.set(option, m);
@@ -239,10 +252,8 @@ export async function handleRetroSetup(
   }
 
   // 1. Harness repo + optional external git remote
-  const harnessInput = (
-    await ui.input("Harness git repo path", DEFAULT_HARNESS_REPO)
-  )?.trim();
-  if (!harnessInput) {
+  const harnessInput = await inputWithDefault(ui, "Harness git repo path", DEFAULT_HARNESS_REPO);
+  if (harnessInput === undefined) {
     ui.notify("Setup cancelled.", "warning");
     return;
   }
@@ -267,36 +278,16 @@ export async function handleRetroSetup(
     return;
   }
 
-  // 3. Judge model (automatically excludes proposer from picker)
-  let judge: ModelConfig | null = null;
-  while (!judge) {
-    const candidate = await pickModelInPi(
-      ui,
-      "Judge (Model B, must differ from Proposer)",
-      registryModels,
-      {
-        provider: proposer.provider,
-        baseUrl: proposer.baseUrl,
-        model: proposer.model === "llama-3.3-70b" ? "claude-sonnet-4-20250514" : "llama-3.3-70b",
-        apiKeyEnv: proposer.apiKeyEnv,
-      },
-      proposer,
-    );
-    if (!candidate) {
-      ui.notify("Setup cancelled.", "warning");
-      return;
-    }
-
-    const pKey = `${proposer.provider}:${proposer.model.toLowerCase()}`;
-    const jKey = `${candidate.provider}:${candidate.model.toLowerCase()}`;
-    if (pKey === jKey) {
-      ui.notify(
-        "Judge must use a different provider or model than Proposer. Please choose another.",
-        "warning",
-      );
-      continue;
-    }
-    judge = candidate;
+  // 3. Judge model (independent instance; may be the same model as Proposer)
+  const judge = await pickModelInPi(ui, "Judge (Model B)", registryModels, {
+    provider: proposer.provider,
+    baseUrl: proposer.baseUrl,
+    model: proposer.model,
+    apiKeyEnv: proposer.apiKeyEnv,
+  });
+  if (!judge) {
+    ui.notify("Setup cancelled.", "warning");
+    return;
   }
 
   // 4. Initialize harness repo & write config
@@ -562,6 +553,7 @@ export default function piRetroExtension(pi: PiExtensionAPI): void {
           },
           judge: {
             type: "object",
+            description: "Judge model config; may be the same model as proposer (each call is a separate instance)",
             required: ["provider", "baseUrl", "model"],
             properties: {
               provider: { type: "string", enum: ["openai-compatible", "anthropic"] },
