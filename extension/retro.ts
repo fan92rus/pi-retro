@@ -11,10 +11,16 @@ import {
   formatHarnessTree,
   readHarnessTree,
   resolveHarnessPath,
+  type HarnessFile,
 } from "./harness.ts";
 import { loadHarnessHistory } from "./history.ts";
 import { createFetchLlmClient, extractJson, type LlmClient } from "./llm.ts";
-import { collectSessions, formatSessionDigests } from "./sessions.ts";
+import {
+  collectRecentSessionsForHistoryCheck,
+  collectSessions,
+  formatSessionDigests,
+  type SessionDigest,
+} from "./sessions.ts";
 
 export interface Proposal {
   id: string;
@@ -76,6 +82,189 @@ export interface RetroRunResult {
 
 const VALID_ACTIONS = new Set<ProposalAction>(["add", "update", "expand", "shrink"]);
 const VALID_RISKS = new Set<"none" | "low" | "high">(["none", "low", "high"]);
+
+const ESTIMATED_TOKENS_PER_FRICTION_TURN = 8_000;
+
+const STOPWORDS = new Set([
+  "this",
+  "that",
+  "with",
+  "from",
+  "have",
+  "will",
+  "when",
+  "what",
+  "where",
+  "which",
+  "about",
+  "into",
+  "only",
+  "before",
+  "after",
+  "should",
+  "never",
+  "always",
+  "avoid",
+  "user",
+  "agent",
+  "session",
+  "sessions",
+  "rule",
+  "rules",
+  "file",
+  "files",
+  "code",
+  "make",
+  "more",
+  "less",
+  "than",
+  "then",
+  "them",
+  "they",
+  "their",
+  "there",
+  "also",
+  "just",
+  "been",
+  "being",
+  "does",
+  "dont",
+  "must",
+  "need",
+  "needs",
+  "using",
+  "used",
+  "instead",
+  "without",
+]);
+
+export function estimateTokens(text: string | null | undefined): number {
+  if (!text) {
+    return 0;
+  }
+  return Math.ceil(text.length / 4);
+}
+
+export interface HistoricalSavingsEstimate {
+  sessionsChecked: number;
+  matchingSessions: number;
+  matchingFrictionTurns: number;
+  estimatedSavedTokens: number;
+  matchedSessionIds: string[];
+}
+
+function extractProposalKeywords(proposal: Proposal): string[] {
+  const source = `${proposal.title} ${proposal.rationale} ${proposal.evidence.join(" ")}`.toLowerCase();
+  const tokens = source.match(/[a-z0-9_-]{4,}/g) ?? [];
+  const counts = new Map<string, number>();
+  for (const tok of tokens) {
+    if (STOPWORDS.has(tok) || /^\d+$/.test(tok)) {
+      continue;
+    }
+    counts.set(tok, (counts.get(tok) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)
+    .slice(0, 8)
+    .map(([word]) => word);
+}
+
+/**
+ * Bounded per-issue check against up to N recent sessions to estimate
+ * how many past friction turns (and rough tokens) this proposal could have saved.
+ */
+export function estimateHistoricalSavings(
+  proposal: Proposal,
+  recentSessions: SessionDigest[],
+): HistoricalSavingsEstimate {
+  const keywords = extractProposalKeywords(proposal);
+  if (recentSessions.length === 0 || keywords.length === 0) {
+    return {
+      sessionsChecked: recentSessions.length,
+      matchingSessions: 0,
+      matchingFrictionTurns: 0,
+      estimatedSavedTokens: 0,
+      matchedSessionIds: [],
+    };
+  }
+
+  const minHits = keywords.length >= 3 ? 2 : 1;
+  let matchingSessions = 0;
+  let matchingFrictionTurns = 0;
+  const matchedSessionIds: string[] = [];
+
+  for (const session of recentSessions) {
+    let sessionHits = 0;
+    for (const sig of session.frictionSignals) {
+      const hay = sig.detail.toLowerCase();
+      let keywordMatches = 0;
+      for (const kw of keywords) {
+        if (hay.includes(kw)) {
+          keywordMatches += 1;
+        }
+      }
+      if (keywordMatches >= minHits) {
+        sessionHits += 1;
+      }
+    }
+
+    if (sessionHits > 0) {
+      matchingSessions += 1;
+      matchingFrictionTurns += sessionHits;
+      matchedSessionIds.push(session.sessionId);
+    }
+  }
+
+  return {
+    sessionsChecked: recentSessions.length,
+    matchingSessions,
+    matchingFrictionTurns,
+    estimatedSavedTokens: matchingFrictionTurns * ESTIMATED_TOKENS_PER_FRICTION_TURN,
+    matchedSessionIds,
+  };
+}
+
+function getFileTokens(tree: HarnessFile[], relPath: string): number {
+  const found = tree.find((f) => f.path === relPath);
+  return estimateTokens(found?.content);
+}
+
+function formatTokenRoiBrief(params: {
+  proposal: Proposal;
+  beforeTokens: number;
+  afterTokens: number;
+  maxAgentsMdTokens: number;
+  historical: HistoricalSavingsEstimate;
+}): string {
+  const delta = params.afterTokens - params.beforeTokens;
+  const signedDelta = delta >= 0 ? `+${delta}` : String(delta);
+  const isAlwaysOn = params.proposal.path === "AGENTS.md";
+
+  const lines: string[] = [
+    `Target: ${params.proposal.path} (${isAlwaysOn ? "ALWAYS-ON — loaded every turn" : "ON-DEMAND — 0 idle token cost"})`,
+    `Token impact: ${params.beforeTokens} -> ${params.afterTokens} est. tokens (${signedDelta} tokens)`,
+  ];
+
+  if (isAlwaysOn) {
+    lines.push(
+      `AGENTS.md budget: ${params.afterTokens} / ${params.maxAgentsMdTokens} est. tokens`,
+    );
+  }
+
+  if (params.historical.sessionsChecked > 0) {
+    const ids =
+      params.historical.matchedSessionIds.length > 0
+        ? ` [${params.historical.matchedSessionIds.slice(0, 5).join(", ")}]`
+        : "";
+    lines.push(
+      `Past-history check (bounded to last ${params.historical.sessionsChecked} sessions): ${params.historical.matchingSessions} session(s), ${params.historical.matchingFrictionTurns} matching friction turn(s) (~${params.historical.estimatedSavedTokens.toLocaleString("en-US")} est. tokens at ~8k/turn)${ids}`,
+    );
+  } else {
+    lines.push("Past-history check: disabled or no recent sessions available.");
+  }
+
+  return lines.join("\n");
+}
 
 export function parseProposals(rawText: string, maxProposals: number): Proposal[] {
   const parsed = extractJson(rawText);
@@ -159,6 +348,8 @@ function buildProposerPrompt(params: {
   decisions: string;
   sessionDigestsText: string;
   maxProposals: number;
+  agentsMdTokens: number;
+  maxAgentsMdTokens: number;
 }): { system: string; user: string } {
   const system = [
     "You are the Proposer in pi-retro, an offline self-improvement loop for an AI coding agent harness.",
@@ -170,7 +361,8 @@ function buildProposerPrompt(params: {
     "3. Every proposal MUST cite concrete session evidence (session ID + quote/pattern) and explain why it is a general rule rather than a one-off fix.",
     "4. ANTI-OSCILLATION RULE: Inspect the COMPLETE git history and DECISIONS.md below. NEVER re-introduce a reverted commit or a previously rejected idea unless new session evidence directly addresses the original failure reason.",
     "5. SCOPE SAFETY: Only target relative paths inside the harness repo (never .., absolute paths, .git, or extension source code). Never delete DECISIONS.md.",
-    "6. Return ONLY a strict JSON array matching this schema (no markdown commentary outside JSON):",
+    `6. TOKEN ECONOMY: AGENTS.md is loaded on EVERY turn (current: ~${params.agentsMdTokens} / ${params.maxAgentsMdTokens} est. tokens budget). Keep AGENTS.md ultra-terse (1-line rules). Move specialized or longer workflows into on-demand skills/* or prompts/* instead of bloating AGENTS.md. Never exceed the AGENTS.md token budget without pruning.`,
+    "7. Return ONLY a strict JSON array matching this schema (no markdown commentary outside JSON):",
     "[",
     "  {",
     '    "id": "short-kebab-id",',
@@ -204,6 +396,7 @@ function buildProposerPrompt(params: {
 
 function buildJudgePrompt(params: {
   proposal: Proposal;
+  tokenRoiBrief: string;
   harnessTreeText: string;
   gitHistory: string;
   decisions: string;
@@ -211,11 +404,12 @@ function buildJudgePrompt(params: {
 }): { system: string; user: string } {
   const system = [
     "You are the independent Judge in pi-retro. You gate changes to the agent harness; adopted proposals are auto-committed without human diff review.",
-    "Evaluate the single proposal below against FOUR criteria:",
+    "Evaluate the single proposal below against FIVE criteria:",
     "1. Session evidence: Is the problem real, recurring, and supported by the session digests, or is it a one-off / hallucinated issue?",
-    "2. Harness quality: Does it improve the harness without contradicting existing rules, adding bloat, or over-specifying?",
+    "2. Harness quality: Does it improve the harness without contradicting existing rules or over-specifying?",
     "3. Anti-oscillation: Check the COMPLETE git history (including reverts) and DECISIONS.md. Reject if it bounces back toward a reverted commit or previously rejected idea without compelling new evidence addressing the original failure reason.",
     "4. Scope safety: Relative path inside the harness repo, no path traversal, no .git edits, no secrets, no extension self-modification.",
+    "5. Token economy & ROI: pi stays lean (~8-10k tokens per call). AGENTS.md is always-on every turn, whereas skills/* and prompts/* are on-demand. Weigh the per-turn token cost against generous expected future savings (a single avoided user correction or tool-error retry saves ~8-10k tokens!) and the bounded past-history check below. Reject verbose prose or low-ROI AGENTS.md additions; favor terse 1-line rules, shrink/pruning edits, or moving specialized workflows to skills/*.",
     "",
     "When in doubt, REJECT. Return ONLY a strict JSON object:",
     '{ "verdict": "adopt" | "reject", "reason": "concise justification", "oscillationRisk": "none" | "low" | "high" }',
@@ -224,6 +418,9 @@ function buildJudgePrompt(params: {
   const user = [
     "=== PROPOSAL TO EVALUATE ===",
     JSON.stringify(params.proposal, null, 2),
+    "",
+    "=== TOKEN COST & BOUNDED PAST-SAVINGS BRIEF ===",
+    params.tokenRoiBrief,
     "",
     "=== CURRENT HARNESS TREE ===",
     params.harnessTreeText,
@@ -305,6 +502,11 @@ export async function runRetro(
   const history = loadHarnessHistory(config.harnessRepo, config.maxHistoryChars);
   const initialTree = readHarnessTree(config.harnessRepo);
   const sessionDigestsText = formatSessionDigests(digests);
+  const recentSessionsForHistory = collectRecentSessionsForHistoryCheck(
+    config.sessionsDir,
+    config.maxHistoryCheckSessions,
+    config.maxExcerptChars,
+  );
 
   const proposerPrompt = buildProposerPrompt({
     harnessTreeText: formatHarnessTree(initialTree),
@@ -312,6 +514,8 @@ export async function runRetro(
     decisions: history.decisions,
     sessionDigestsText,
     maxProposals: config.maxProposalsPerRun,
+    agentsMdTokens: getFileTokens(initialTree, "AGENTS.md"),
+    maxAgentsMdTokens: config.maxAgentsMdTokens,
   });
 
   const rawProposals = await llm.complete(config.proposer, proposerPrompt);
@@ -348,11 +552,38 @@ export async function runRetro(
       ? history
       : loadHarnessHistory(config.harnessRepo, config.maxHistoryChars);
 
+    // 1b. Enforce configurable always-on AGENTS.md token budget (allow shrink if already over budget)
+    const beforeTokens = getFileTokens(currentTree, safeProposal.path);
+    const afterTokens = estimateTokens(safeProposal.content);
+    if (
+      safeProposal.path === "AGENTS.md" &&
+      afterTokens > config.maxAgentsMdTokens &&
+      afterTokens >= beforeTokens
+    ) {
+      skipped.push({
+        id: safeProposal.id,
+        path: safeProposal.path,
+        title: safeProposal.title,
+        reason: `Exceeds maxAgentsMdTokens budget (~${afterTokens} > ${config.maxAgentsMdTokens} est. tokens). Tighten wording, prune older rules, or move details to skills/.`,
+      });
+      continue;
+    }
+
+    const historical = estimateHistoricalSavings(safeProposal, recentSessionsForHistory);
+    const tokenRoiBrief = formatTokenRoiBrief({
+      proposal: safeProposal,
+      beforeTokens,
+      afterTokens,
+      maxAgentsMdTokens: config.maxAgentsMdTokens,
+      historical,
+    });
+
     // 2. Ask independent Judge model (fail-closed on any network/parse error)
     let verdict: JudgeVerdict;
     try {
       const judgePrompt = buildJudgePrompt({
         proposal: safeProposal,
+        tokenRoiBrief,
         harnessTreeText: formatHarnessTree(currentTree),
         gitHistory: currentHistory.gitHistory,
         decisions: currentHistory.decisions,

@@ -381,6 +381,10 @@ export async function handleConfigureTool(
       typeof params.maxProposalsPerRun === "number" ? params.maxProposalsPerRun : 3,
     maxExcerptChars:
       typeof params.maxExcerptChars === "number" ? params.maxExcerptChars : 500,
+    maxAgentsMdTokens:
+      typeof params.maxAgentsMdTokens === "number" ? params.maxAgentsMdTokens : 400,
+    maxHistoryCheckSessions:
+      typeof params.maxHistoryCheckSessions === "number" ? params.maxHistoryCheckSessions : 10,
   };
 
   const validated = validateConfig(rawConfig);
@@ -445,6 +449,7 @@ export async function handleRetroCommand(
         `Harness repo: ${config.harnessRepo}`,
         `Proposer: ${config.proposer.provider}/${config.proposer.model}`,
         `Judge: ${config.judge.provider}/${config.judge.model}`,
+        `AGENTS.md token budget: ${config.maxAgentsMdTokens} est. tokens (history check: last ${config.maxHistoryCheckSessions} sessions)`,
         `Last run: ${state.lastRunIso ?? "never"}`,
         "Recent harness commits:",
         ...commitLines,
@@ -567,6 +572,14 @@ export default function piRetroExtension(pi: PiExtensionAPI): void {
           },
           maxProposalsPerRun: { type: "integer" },
           maxExcerptChars: { type: "integer" },
+          maxAgentsMdTokens: {
+            type: "integer",
+            description: "Token budget cap for always-on AGENTS.md (default: 400 est. tokens)",
+          },
+          maxHistoryCheckSessions: {
+            type: "integer",
+            description: "Max recent sessions scanned per proposal to estimate past savings (default: 10, 0 to disable)",
+          },
         },
       },
       execute: async (_toolCallId, params) => {

@@ -13,7 +13,7 @@ import piRetroExtension, {
   type PiExtensionAPI,
 } from "../extension/index.ts";
 import { createFetchLlmClient, type LlmClient, type LlmPrompt } from "../extension/llm.ts";
-import { runRetro } from "../extension/retro.ts";
+import { estimateHistoricalSavings, runRetro } from "../extension/retro.ts";
 import { ensureSymlink, setupHarnessRepo } from "../extension/setup.ts";
 
 function setupFixture(): {
@@ -575,5 +575,99 @@ test("pi_retro_configure tool lets the pi agent write validated config and initi
     assert.ok(fs.lstatSync(agentsLink).isSymbolicLink());
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runRetro enforces maxAgentsMdTokens budget, allows shrinking, and passes bounded past-savings brief to Judge", async () => {
+  const fx = setupFixture();
+  try {
+    const tightConfig = validateConfig({
+      ...fx.config,
+      maxAgentsMdTokens: 60,
+      maxHistoryCheckSessions: 5,
+    });
+
+    const seenJudgePrompts: string[] = [];
+    const mockLlm: LlmClient = {
+      async complete(model, prompt) {
+        if (model.model === "proposer-model-a") {
+          return JSON.stringify([
+            {
+              id: "bloated-agents",
+              action: "expand",
+              path: "AGENTS.md",
+              title: "Huge wall of text in AGENTS.md",
+              rationale: "Run targeted tests before full suite to prevent timeout.",
+              evidence: ["session sess-abc: timeout running full suite"],
+              historyCheck: "ok",
+              content: "# Harness\n\n" + "Very verbose prose about tests. ".repeat(30),
+            },
+            {
+              id: "terse-agents",
+              action: "update",
+              path: "AGENTS.md",
+              title: "Run targeted tests before full suite",
+              rationale: "Avoid timeout running full suite.",
+              evidence: ["session sess-abc: timeout running full suite"],
+              historyCheck: "ok",
+              content: "# Harness\n\n- Run targeted tests first.\n",
+            },
+          ]);
+        }
+        seenJudgePrompts.push(prompt.user);
+        return JSON.stringify({
+          verdict: "adopt",
+          reason: "Terse and high ROI.",
+          oscillationRisk: "none",
+        });
+      },
+    };
+
+    const result = await runRetro(tightConfig, { dryRun: true, llm: mockLlm });
+    assert.equal(result.skipped.length, 1);
+    assert.ok(result.skipped[0]?.reason.includes("maxAgentsMdTokens"));
+    assert.equal(result.adopted.length, 1);
+    assert.equal(result.adopted[0]?.id, "terse-agents");
+
+    // Judge received the Token Cost & Bounded Past-Savings Brief
+    assert.equal(seenJudgePrompts.length, 1);
+    assert.ok(seenJudgePrompts[0]?.includes("TOKEN COST & BOUNDED PAST-SAVINGS BRIEF"));
+    assert.ok(seenJudgePrompts[0]?.includes("AGENTS.md budget:"));
+    assert.ok(seenJudgePrompts[0]?.includes("Past-history check (bounded to last 1 sessions)"));
+    assert.ok(seenJudgePrompts[0]?.includes("1 session(s)"));
+
+    // Unit check for estimateHistoricalSavings
+    const est = estimateHistoricalSavings(
+      {
+        id: "t1",
+        action: "update",
+        path: "AGENTS.md",
+        title: "Run targeted tests before full suite",
+        rationale: "Avoid timeout running full suite",
+        evidence: ["timeout running full suite"],
+        historyCheck: "ok",
+        content: "# Harness\n",
+      },
+      [
+        {
+          sessionId: "s-past-1",
+          filePath: "s1.jsonl",
+          mtimeMs: 1,
+          turnCount: 3,
+          toolErrorCount: 1,
+          frictionSignals: [
+            { kind: "tool_error", detail: "bash error: timeout running full suite" },
+            { kind: "user_correction", detail: "don't run the full suite, run targeted tests" },
+          ],
+          excerpts: [],
+        },
+      ],
+    );
+    assert.equal(est.sessionsChecked, 1);
+    assert.equal(est.matchingSessions, 1);
+    assert.equal(est.matchingFrictionTurns, 2);
+    assert.equal(est.estimatedSavedTokens, 16_000);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }
 });

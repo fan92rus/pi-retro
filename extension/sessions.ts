@@ -373,6 +373,48 @@ export function collectSessions(options: CollectSessionsOptions): {
   return { digests, processedMap };
 }
 
+export function collectRecentSessionsForHistoryCheck(
+  sessionsDir: string,
+  maxSessions: number,
+  maxExcerptChars: number,
+): SessionDigest[] {
+  if (maxSessions <= 0) {
+    return [];
+  }
+  const files = listJsonlFiles(sessionsDir);
+  const withMtime: Array<{ filePath: string; mtimeMs: number }> = [];
+  for (const filePath of files) {
+    try {
+      const stat = fs.statSync(filePath);
+      withMtime.push({ filePath, mtimeMs: stat.mtimeMs });
+    } catch {
+      continue;
+    }
+  }
+  // Most recent N sessions only (bounded research per issue)
+  withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const bounded = withMtime.slice(0, maxSessions);
+
+  const digests: SessionDigest[] = [];
+  for (const item of bounded) {
+    try {
+      const rawContent = fs.readFileSync(item.filePath, "utf8");
+      const digest = buildSessionDigest(
+        rawContent,
+        item.filePath,
+        item.mtimeMs,
+        maxExcerptChars,
+      );
+      if (digest.turnCount > 0) {
+        digests.push(digest);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return digests;
+}
+
 export function formatSessionDigests(digests: SessionDigest[]): string {
   if (digests.length === 0) {
     return "(No new sessions)";

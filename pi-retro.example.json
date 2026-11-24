@@ -15,5 +15,7 @@
     "apiKeyEnv": "OPENAI_API_KEY"
   },
   "maxProposalsPerRun": 3,
-  "maxExcerptChars": 500
+  "maxExcerptChars": 500,
+  "maxAgentsMdTokens": 400,
+  "maxHistoryCheckSessions": 10
 }

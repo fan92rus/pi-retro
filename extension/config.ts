@@ -24,6 +24,8 @@ export interface RetroConfig {
   maxProposalsPerRun: number;
   maxExcerptChars: number;
   maxHistoryChars: number;
+  maxAgentsMdTokens: number;
+  maxHistoryCheckSessions: number;
 }
 
 export interface RetroState {
@@ -35,6 +37,8 @@ export const DEFAULT_CONFIG_PATH = "~/.pi/agent/pi-retro.json";
 export const DEFAULT_MAX_PROPOSALS = 3;
 export const DEFAULT_MAX_EXCERPT_CHARS = 500;
 export const DEFAULT_MAX_HISTORY_CHARS = 60_000;
+export const DEFAULT_MAX_AGENTS_MD_TOKENS = 400;
+export const DEFAULT_MAX_HISTORY_CHECK_SESSIONS = 10;
 
 export function expandHome(filePath: string): string {
   if (filePath === "~") {
@@ -177,6 +181,33 @@ export function validateConfig(raw: unknown): RetroConfig {
     maxHistoryChars = raw.maxHistoryChars;
   }
 
+  let maxAgentsMdTokens = DEFAULT_MAX_AGENTS_MD_TOKENS;
+  if (raw.maxAgentsMdTokens !== undefined) {
+    if (
+      typeof raw.maxAgentsMdTokens !== "number" ||
+      !Number.isInteger(raw.maxAgentsMdTokens) ||
+      raw.maxAgentsMdTokens < 50
+    ) {
+      throw new Error("Invalid config.maxAgentsMdTokens: expected an integer >= 50.");
+    }
+    maxAgentsMdTokens = raw.maxAgentsMdTokens;
+  }
+
+  let maxHistoryCheckSessions = DEFAULT_MAX_HISTORY_CHECK_SESSIONS;
+  if (raw.maxHistoryCheckSessions !== undefined) {
+    if (
+      typeof raw.maxHistoryCheckSessions !== "number" ||
+      !Number.isInteger(raw.maxHistoryCheckSessions) ||
+      raw.maxHistoryCheckSessions < 0 ||
+      raw.maxHistoryCheckSessions > 50
+    ) {
+      throw new Error(
+        "Invalid config.maxHistoryCheckSessions: expected an integer between 0 and 50.",
+      );
+    }
+    maxHistoryCheckSessions = raw.maxHistoryCheckSessions;
+  }
+
   return {
     harnessRepo: path.resolve(expandHome(raw.harnessRepo.trim())),
     sessionsDir: path.resolve(expandHome(raw.sessionsDir.trim())),
@@ -186,6 +217,8 @@ export function validateConfig(raw: unknown): RetroConfig {
     maxProposalsPerRun,
     maxExcerptChars,
     maxHistoryChars,
+    maxAgentsMdTokens,
+    maxHistoryCheckSessions,
   };
 }
 

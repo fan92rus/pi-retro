@@ -28,7 +28,9 @@ You can override the config file path with the `PI_RETRO_CONFIG` environment var
   },
   "maxProposalsPerRun": 3,
   "maxExcerptChars": 500,
-  "maxHistoryChars": 60000
+  "maxHistoryChars": 60000,
+  "maxAgentsMdTokens": 400,
+  "maxHistoryCheckSessions": 10
 }
 ```
 
@@ -44,6 +46,8 @@ You can override the config file path with the `PI_RETRO_CONFIG` environment var
 | `maxProposalsPerRun` | No | `3` | Maximum proposals accepted from the Proposer per `/retro` run (`1`–`20`). |
 | `maxExcerptChars` | No | `500` | Maximum characters kept per turn excerpt in session digests (`>= 50`). |
 | `maxHistoryChars` | No | `60000` | Character budget for full git diff history (`>= 1000`). Above this budget, all commit headers/rationales/stats are kept and full diffs are restricted to the 10 most recent commits plus all revert commits. |
+| `maxAgentsMdTokens` | No | `400` | Always-on token budget cap for `AGENTS.md` (`>= 50`, estimated at ~4 chars/token). Proposals that grow `AGENTS.md` beyond this cap are blocked unless they prune or move details to on-demand `skills/`. |
+| `maxHistoryCheckSessions` | No | `10` | Max number of recent sessions scanned per proposal to estimate past friction tokens that could have been saved (`0`–`50`; `0` disables). |
 
 ### Model Config Fields (`proposer` and `judge`)
 

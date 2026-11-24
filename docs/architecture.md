@@ -102,7 +102,13 @@ Allowed `action` values: `"add"`, `"update"`, `"expand"`, `"shrink"`.
 
 ### Judge (Model B ≠ Model A) Output Schema
 
-Each proposal is evaluated independently by the Judge against session evidence, harness quality, full git history + `DECISIONS.md`, and scope safety:
+Each proposal is evaluated independently by the Judge against five criteria: session evidence, harness quality, full git history + `DECISIONS.md` (anti-oscillation), scope safety, and **token economy & ROI**:
+
+- **Always-on vs. on-demand awareness**: `AGENTS.md` is loaded on every `pi` turn (capped by `maxAgentsMdTokens`, default `400` est. tokens — shrinking an over-budget `AGENTS.md` is always allowed), while `skills/` and `prompts/` are loaded on demand with ~0 idle token cost.
+- **Generous future-savings framing**: Every avoided user correction or tool-error retry saves ~8–10k tokens of a full `pi` round-trip, so terse high-leverage rules pay for themselves quickly while verbose prose does not.
+- **Bounded past-history savings check**: Before calling the Judge, `estimateHistoricalSavings()` scans at most `maxHistoryCheckSessions` (default `10`) recent scrubbed sessions per proposal to count matching past friction turns and estimate tokens that could have been saved — with zero extra LLM calls.
+
+The Judge returns strict JSON:
 
 ```json
 {
