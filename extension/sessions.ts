@@ -1,0 +1,408 @@
+import fs from "node:fs";
+import path from "node:path";
+import { scrubSecrets } from "./scrub.ts";
+
+export interface SessionHeader {
+  id: string;
+  cwd?: string;
+  timestamp?: string;
+  version?: number;
+}
+
+export interface NormalizedMessage {
+  id: string;
+  parentId: string | null;
+  role: "user" | "assistant" | "toolResult";
+  text: string;
+  toolCalls: string[];
+  toolName?: string;
+  isError: boolean;
+  aborted: boolean;
+  timestamp?: string;
+}
+
+export interface FrictionSignal {
+  kind: "tool_error" | "repeated_tool" | "user_correction" | "abort";
+  detail: string;
+}
+
+export interface SessionDigest {
+  sessionId: string;
+  filePath: string;
+  mtimeMs: number;
+  cwd?: string;
+  timestamp?: string;
+  turnCount: number;
+  toolErrorCount: number;
+  frictionSignals: FrictionSignal[];
+  excerpts: string[];
+}
+
+export interface CollectSessionsOptions {
+  sessionsDir: string;
+  lastRunIso: string | null;
+  processedSessions?: Record<string, number>;
+  maxExcerptChars: number;
+}
+
+interface RawEntry {
+  type?: string;
+  id?: string;
+  parentId?: string | null;
+  version?: number;
+  cwd?: string;
+  timestamp?: string;
+  message?: {
+    role?: string;
+    content?: unknown;
+    toolName?: string;
+    isError?: boolean;
+    stopReason?: string;
+    errorMessage?: string;
+  };
+  role?: string;
+  content?: unknown;
+  toolName?: string;
+  isError?: boolean;
+  stopReason?: string;
+}
+
+const CORRECTION_PATTERNS: RegExp[] = [
+  /^\s*(no|nope|nah|stop|wait|cancel|abort)\b[,!.\s]/i,
+  /\b(don'?t|do not|never)\s+(do|run|edit|touch|change|use|modify|delete|commit)\b/i,
+  /\b(instead of|rather than|not what i|you didn'?t|why did you|that'?s wrong|wrong file|try again|revert that|undo that)\b/i,
+  /^\s*actually[,\s]/i,
+];
+
+function truncateText(text: string, maxChars: number): string {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxChars) {
+    return normalized;
+  }
+  return normalized.slice(0, Math.max(0, maxChars - 1)).trimEnd() + "…";
+}
+
+function extractContent(content: unknown): { text: string; toolCalls: string[] } {
+  if (typeof content === "string") {
+    return { text: content, toolCalls: [] };
+  }
+  if (!Array.isArray(content)) {
+    return { text: "", toolCalls: [] };
+  }
+
+  const textParts: string[] = [];
+  const toolCalls: string[] = [];
+
+  for (const part of content) {
+    if (typeof part === "string") {
+      textParts.push(part);
+      continue;
+    }
+    if (!part || typeof part !== "object") {
+      continue;
+    }
+    const block = part as Record<string, unknown>;
+    if (block.type === "text" && typeof block.text === "string") {
+      textParts.push(block.text);
+    } else if (
+      (block.type === "toolCall" || block.type === "tool_use") &&
+      typeof block.name === "string"
+    ) {
+      toolCalls.push(block.name);
+    }
+  }
+
+  return { text: textParts.join("\n"), toolCalls };
+}
+
+/**
+ * Parses a Pi JSONL v3 session file and walks backwards from the last entry
+ * along parentId links to reconstruct ONLY the active branch (guarding against cycles).
+ */
+export function parseSessionJsonl(
+  rawContent: string,
+  fallbackId = "unknown-session",
+): { header: SessionHeader; messages: NormalizedMessage[] } {
+  const lines = rawContent.split(/\r?\n/);
+  let header: SessionHeader = { id: fallbackId };
+  const entriesById = new Map<string, RawEntry>();
+  const orderedEntries: RawEntry[] = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+    let parsed: RawEntry;
+    try {
+      parsed = JSON.parse(trimmed) as RawEntry;
+    } catch {
+      continue;
+    }
+
+    if (parsed.type === "session") {
+      header = {
+        id: typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : fallbackId,
+        cwd: typeof parsed.cwd === "string" ? parsed.cwd : undefined,
+        timestamp: typeof parsed.timestamp === "string" ? parsed.timestamp : undefined,
+        version: typeof parsed.version === "number" ? parsed.version : undefined,
+      };
+      continue;
+    }
+
+    orderedEntries.push(parsed);
+    if (typeof parsed.id === "string" && parsed.id.length > 0) {
+      entriesById.set(parsed.id, parsed);
+    }
+  }
+
+  // Walk active branch backwards from the last entry that has an id
+  let activeEntries: RawEntry[] = [];
+  const lastWithId = [...orderedEntries].reverse().find((e) => typeof e.id === "string" && e.id.length > 0);
+
+  if (lastWithId && lastWithId.id) {
+    const visited = new Set<string>();
+    let current: RawEntry | undefined = lastWithId;
+    while (current) {
+      if (current.id) {
+        if (visited.has(current.id)) {
+          break; // cycle guard
+        }
+        visited.add(current.id);
+      }
+      activeEntries.push(current);
+      if (typeof current.parentId === "string" && current.parentId.length > 0) {
+        current = entriesById.get(current.parentId);
+      } else {
+        break;
+      }
+    }
+    activeEntries.reverse();
+  } else {
+    activeEntries = orderedEntries;
+  }
+
+  const messages: NormalizedMessage[] = [];
+  for (let i = 0; i < activeEntries.length; i++) {
+    const entry = activeEntries[i]!;
+    if (entry.type !== "message") {
+      continue;
+    }
+
+    const msg = entry.message ?? entry;
+    const role = msg.role;
+    if (role !== "user" && role !== "assistant" && role !== "toolResult") {
+      continue;
+    }
+
+    const { text, toolCalls } = extractContent(msg.content);
+    const stopReason = typeof msg.stopReason === "string" ? msg.stopReason : undefined;
+    const aborted = stopReason === "aborted" || stopReason === "error";
+
+    messages.push({
+      id: entry.id ?? `msg-${i}`,
+      parentId: entry.parentId ?? null,
+      role,
+      text,
+      toolCalls,
+      toolName: typeof msg.toolName === "string" ? msg.toolName : undefined,
+      isError: Boolean(msg.isError),
+      aborted,
+      timestamp: entry.timestamp,
+    });
+  }
+
+  return { header, messages };
+}
+
+export function buildSessionDigest(
+  rawContent: string,
+  filePath: string,
+  mtimeMs: number,
+  maxExcerptChars: number,
+): SessionDigest {
+  const fallbackId = path.basename(filePath, ".jsonl");
+  const { header, messages } = parseSessionJsonl(rawContent, fallbackId);
+
+  const frictionSignals: FrictionSignal[] = [];
+  const excerpts: string[] = [];
+  let toolErrorCount = 0;
+  let lastToolCallSignature = "";
+  let consecutiveSameToolCount = 0;
+  let previousWasError = false;
+
+  for (const msg of messages) {
+    const scrubbedText = scrubSecrets(msg.text);
+    const shortText = truncateText(scrubbedText, maxExcerptChars);
+
+    if (msg.role === "user") {
+      if (shortText) {
+        excerpts.push(`USER: ${shortText}`);
+      }
+      const isCorrection =
+        CORRECTION_PATTERNS.some((re) => re.test(scrubbedText)) ||
+        (previousWasError && scrubbedText.trim().length > 0 && scrubbedText.trim().length < 220);
+      if (isCorrection && shortText) {
+        frictionSignals.push({
+          kind: "user_correction",
+          detail: shortText,
+        });
+      }
+      previousWasError = false;
+    } else if (msg.role === "assistant") {
+      const toolSummary = msg.toolCalls.length > 0 ? ` [tools: ${msg.toolCalls.join(", ")}]` : "";
+      if (shortText || toolSummary) {
+        excerpts.push(`ASSISTANT${toolSummary}: ${shortText || "(tool calls only)"}`);
+      }
+
+      if (msg.toolCalls.length > 0) {
+        const sig = msg.toolCalls.join(",");
+        if (sig === lastToolCallSignature) {
+          consecutiveSameToolCount += 1;
+          if (consecutiveSameToolCount === 2) {
+            frictionSignals.push({
+              kind: "repeated_tool",
+              detail: `Repeated tool call pattern (${sig}) 3+ times consecutively`,
+            });
+          }
+        } else {
+          lastToolCallSignature = sig;
+          consecutiveSameToolCount = 0;
+        }
+      }
+
+      if (msg.aborted) {
+        frictionSignals.push({
+          kind: "abort",
+          detail: shortText || "Assistant turn aborted or errored",
+        });
+      }
+      previousWasError = false;
+    } else if (msg.role === "toolResult") {
+      const toolLabel = msg.toolName ?? "tool";
+      if (msg.isError) {
+        toolErrorCount += 1;
+        previousWasError = true;
+        const detail = `${toolLabel} error: ${shortText || "(no error output)"}`;
+        frictionSignals.push({
+          kind: "tool_error",
+          detail,
+        });
+        excerpts.push(`TOOL_ERROR(${toolLabel}): ${shortText || "(no error output)"}`);
+      } else {
+        previousWasError = false;
+      }
+    }
+  }
+
+  return {
+    sessionId: header.id,
+    filePath: scrubSecrets(filePath),
+    mtimeMs,
+    cwd: header.cwd ? scrubSecrets(header.cwd) : undefined,
+    timestamp: header.timestamp,
+    turnCount: messages.length,
+    toolErrorCount,
+    frictionSignals,
+    excerpts,
+  };
+}
+
+function listJsonlFiles(dir: string): string[] {
+  if (!fs.existsSync(dir)) {
+    return [];
+  }
+  const results: string[] = [];
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const subEntries = fs.readdirSync(fullPath, { withFileTypes: true });
+      for (const sub of subEntries) {
+        if (sub.isFile() && sub.name.endsWith(".jsonl")) {
+          results.push(path.join(fullPath, sub.name));
+        }
+      }
+    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      results.push(fullPath);
+    }
+  }
+  return results.sort();
+}
+
+export function collectSessions(options: CollectSessionsOptions): {
+  digests: SessionDigest[];
+  processedMap: Record<string, number>;
+} {
+  const files = listJsonlFiles(options.sessionsDir);
+  const lastRunMs = options.lastRunIso ? Date.parse(options.lastRunIso) : null;
+  const previousMap = options.processedSessions ?? {};
+  const processedMap: Record<string, number> = { ...previousMap };
+  const digests: SessionDigest[] = [];
+
+  for (const filePath of files) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      continue;
+    }
+
+    const prevMtime = previousMap[filePath];
+    if (prevMtime !== undefined && stat.mtimeMs <= prevMtime) {
+      continue;
+    }
+    if (prevMtime === undefined && lastRunMs !== null && Number.isFinite(lastRunMs) && stat.mtimeMs <= lastRunMs) {
+      continue;
+    }
+
+    let rawContent: string;
+    try {
+      rawContent = fs.readFileSync(filePath, "utf8");
+    } catch {
+      continue;
+    }
+
+    const digest = buildSessionDigest(rawContent, filePath, stat.mtimeMs, options.maxExcerptChars);
+    processedMap[filePath] = stat.mtimeMs;
+    if (digest.turnCount > 0) {
+      digests.push(digest);
+    }
+  }
+
+  return { digests, processedMap };
+}
+
+export function formatSessionDigests(digests: SessionDigest[]): string {
+  if (digests.length === 0) {
+    return "(No new sessions)";
+  }
+
+  return digests
+    .map((d) => {
+      const lines: string[] = [
+        `=== SESSION ${d.sessionId} ===`,
+        `Turns: ${d.turnCount} | Tool errors: ${d.toolErrorCount} | Friction signals: ${d.frictionSignals.length}`,
+      ];
+      if (d.cwd) {
+        lines.push(`CWD: ${d.cwd}`);
+      }
+      if (d.timestamp) {
+        lines.push(`Timestamp: ${d.timestamp}`);
+      }
+      if (d.frictionSignals.length > 0) {
+        lines.push("Friction signals:");
+        for (const sig of d.frictionSignals) {
+          lines.push(`  - [${sig.kind}] ${sig.detail}`);
+        }
+      }
+      if (d.excerpts.length > 0) {
+        lines.push("Active-branch excerpts:");
+        for (const ex of d.excerpts) {
+          lines.push(`  ${ex}`);
+        }
+      }
+      return lines.join("\n");
+    })
+    .join("\n\n");
+}

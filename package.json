@@ -1,0 +1,29 @@
+{
+  "name": "pi-retro",
+  "version": "0.1.0",
+  "description": "Lean, Harness²-inspired offline improvement loop for pi with judge gating and git-versioned anti-oscillation history",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lifetime42/pi-retro.git"
+  },
+  "private": true,
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extension/index.ts"]
+  },
+  "scripts": {
+    "setup": "node scripts/setup.ts",
+    "init-harness": "node scripts/init-harness.ts",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,247 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export type LlmProvider = "openai-compatible" | "anthropic";
+
+export interface ModelConfig {
+  provider: LlmProvider;
+  baseUrl: string;
+  model: string;
+  apiKeyEnv?: string;
+  apiKey?: string;
+  maxTokens?: number;
+  temperature?: number;
+  timeoutMs?: number;
+}
+
+export interface RetroConfig {
+  harnessRepo: string;
+  sessionsDir: string;
+  stateFile: string;
+  proposer: ModelConfig;
+  judge: ModelConfig;
+  maxProposalsPerRun: number;
+  maxExcerptChars: number;
+  maxHistoryChars: number;
+}
+
+export interface RetroState {
+  lastRunIso: string | null;
+  processedSessions: Record<string, number>;
+}
+
+export const DEFAULT_CONFIG_PATH = "~/.pi/agent/pi-retro.json";
+export const DEFAULT_MAX_PROPOSALS = 3;
+export const DEFAULT_MAX_EXCERPT_CHARS = 500;
+export const DEFAULT_MAX_HISTORY_CHARS = 60_000;
+
+export function expandHome(filePath: string): string {
+  if (filePath === "~") {
+    return os.homedir();
+  }
+  if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
+    return path.join(os.homedir(), filePath.slice(2));
+  }
+  return filePath;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateModelConfig(raw: unknown, label: string): ModelConfig {
+  if (!isRecord(raw)) {
+    throw new Error(`Invalid ${label} config: expected an object.`);
+  }
+
+  const provider = raw.provider;
+  if (provider !== "openai-compatible" && provider !== "anthropic") {
+    throw new Error(
+      `Invalid ${label}.provider: expected "openai-compatible" or "anthropic", got ${JSON.stringify(provider)}.`,
+    );
+  }
+
+  if (typeof raw.baseUrl !== "string" || raw.baseUrl.trim().length === 0) {
+    throw new Error(`Invalid ${label}.baseUrl: expected a non-empty string.`);
+  }
+
+  if (typeof raw.model !== "string" || raw.model.trim().length === 0) {
+    throw new Error(`Invalid ${label}.model: expected a non-empty string.`);
+  }
+
+  const config: ModelConfig = {
+    provider,
+    baseUrl: raw.baseUrl.trim(),
+    model: raw.model.trim(),
+  };
+
+  if (raw.apiKeyEnv !== undefined) {
+    if (typeof raw.apiKeyEnv !== "string" || raw.apiKeyEnv.trim().length === 0) {
+      throw new Error(`Invalid ${label}.apiKeyEnv: expected a non-empty string when provided.`);
+    }
+    config.apiKeyEnv = raw.apiKeyEnv.trim();
+  }
+
+  if (raw.apiKey !== undefined) {
+    if (typeof raw.apiKey !== "string") {
+      throw new Error(`Invalid ${label}.apiKey: expected a string when provided.`);
+    }
+    config.apiKey = raw.apiKey;
+  }
+
+  if (raw.maxTokens !== undefined) {
+    if (typeof raw.maxTokens !== "number" || !Number.isInteger(raw.maxTokens) || raw.maxTokens < 1) {
+      throw new Error(`Invalid ${label}.maxTokens: expected a positive integer.`);
+    }
+    config.maxTokens = raw.maxTokens;
+  }
+
+  if (raw.temperature !== undefined) {
+    if (typeof raw.temperature !== "number" || Number.isNaN(raw.temperature) || raw.temperature < 0 || raw.temperature > 2) {
+      throw new Error(`Invalid ${label}.temperature: expected a number between 0 and 2.`);
+    }
+    config.temperature = raw.temperature;
+  }
+
+  if (raw.timeoutMs !== undefined) {
+    if (typeof raw.timeoutMs !== "number" || !Number.isInteger(raw.timeoutMs) || raw.timeoutMs < 1000) {
+      throw new Error(`Invalid ${label}.timeoutMs: expected an integer >= 1000.`);
+    }
+    config.timeoutMs = raw.timeoutMs;
+  }
+
+  return config;
+}
+
+export function validateConfig(raw: unknown): RetroConfig {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid pi-retro config: expected a JSON object.");
+  }
+
+  if (typeof raw.harnessRepo !== "string" || raw.harnessRepo.trim().length === 0) {
+    throw new Error("Invalid config.harnessRepo: expected a non-empty path string.");
+  }
+  if (typeof raw.sessionsDir !== "string" || raw.sessionsDir.trim().length === 0) {
+    throw new Error("Invalid config.sessionsDir: expected a non-empty path string.");
+  }
+  if (typeof raw.stateFile !== "string" || raw.stateFile.trim().length === 0) {
+    throw new Error("Invalid config.stateFile: expected a non-empty path string.");
+  }
+
+  const proposer = validateModelConfig(raw.proposer, "proposer");
+  const judge = validateModelConfig(raw.judge, "judge");
+
+  const proposerKey = `${proposer.provider}:${proposer.model.toLowerCase()}`;
+  const judgeKey = `${judge.provider}:${judge.model.toLowerCase()}`;
+  if (proposerKey === judgeKey) {
+    throw new Error(
+      `Invalid config: proposer and judge must use different models (both are ${proposer.provider}/${proposer.model}).`,
+    );
+  }
+
+  let maxProposalsPerRun = DEFAULT_MAX_PROPOSALS;
+  if (raw.maxProposalsPerRun !== undefined) {
+    if (
+      typeof raw.maxProposalsPerRun !== "number" ||
+      !Number.isInteger(raw.maxProposalsPerRun) ||
+      raw.maxProposalsPerRun < 1 ||
+      raw.maxProposalsPerRun > 20
+    ) {
+      throw new Error("Invalid config.maxProposalsPerRun: expected an integer between 1 and 20.");
+    }
+    maxProposalsPerRun = raw.maxProposalsPerRun;
+  }
+
+  let maxExcerptChars = DEFAULT_MAX_EXCERPT_CHARS;
+  if (raw.maxExcerptChars !== undefined) {
+    if (
+      typeof raw.maxExcerptChars !== "number" ||
+      !Number.isInteger(raw.maxExcerptChars) ||
+      raw.maxExcerptChars < 50
+    ) {
+      throw new Error("Invalid config.maxExcerptChars: expected an integer >= 50.");
+    }
+    maxExcerptChars = raw.maxExcerptChars;
+  }
+
+  let maxHistoryChars = DEFAULT_MAX_HISTORY_CHARS;
+  if (raw.maxHistoryChars !== undefined) {
+    if (
+      typeof raw.maxHistoryChars !== "number" ||
+      !Number.isInteger(raw.maxHistoryChars) ||
+      raw.maxHistoryChars < 1000
+    ) {
+      throw new Error("Invalid config.maxHistoryChars: expected an integer >= 1000.");
+    }
+    maxHistoryChars = raw.maxHistoryChars;
+  }
+
+  return {
+    harnessRepo: path.resolve(expandHome(raw.harnessRepo.trim())),
+    sessionsDir: path.resolve(expandHome(raw.sessionsDir.trim())),
+    stateFile: path.resolve(expandHome(raw.stateFile.trim())),
+    proposer,
+    judge,
+    maxProposalsPerRun,
+    maxExcerptChars,
+    maxHistoryChars,
+  };
+}
+
+export function resolveConfigPath(configPath?: string): string {
+  const target = configPath ?? process.env.PI_RETRO_CONFIG ?? DEFAULT_CONFIG_PATH;
+  return path.resolve(expandHome(target));
+}
+
+export function loadConfig(configPath?: string): RetroConfig {
+  const resolved = resolveConfigPath(configPath);
+  if (!fs.existsSync(resolved)) {
+    throw new Error(
+      `pi-retro config not found at ${resolved}. Create it before running /retro.`,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    const content = fs.readFileSync(resolved, "utf8");
+    parsed = JSON.parse(content);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to parse pi-retro config at ${resolved}: ${message}`);
+  }
+
+  return validateConfig(parsed);
+}
+
+export function loadState(stateFile: string): RetroState {
+  const resolved = path.resolve(expandHome(stateFile));
+  if (!fs.existsSync(resolved)) {
+    return { lastRunIso: null, processedSessions: {} };
+  }
+
+  try {
+    const parsed = JSON.parse(fs.readFileSync(resolved, "utf8")) as unknown;
+    if (!isRecord(parsed)) {
+      return { lastRunIso: null, processedSessions: {} };
+    }
+    const lastRunIso = typeof parsed.lastRunIso === "string" ? parsed.lastRunIso : null;
+    const processedSessions: Record<string, number> = {};
+    if (isRecord(parsed.processedSessions)) {
+      for (const [key, val] of Object.entries(parsed.processedSessions)) {
+        if (typeof val === "number" && Number.isFinite(val)) {
+          processedSessions[key] = val;
+        }
+      }
+    }
+    return { lastRunIso, processedSessions };
+  } catch {
+    return { lastRunIso: null, processedSessions: {} };
+  }
+}
+
+export function saveState(stateFile: string, state: RetroState): void {
+  const resolved = path.resolve(expandHome(stateFile));
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  fs.writeFileSync(resolved, JSON.stringify(state, null, 2) + "\n", "utf8");
+}

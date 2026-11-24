@@ -1,0 +1,19 @@
+{
+  "harnessRepo": "~/pi-retro/harness",
+  "sessionsDir": "~/.pi/agent/sessions",
+  "stateFile": "~/.pi/agent/pi-retro-state.json",
+  "proposer": {
+    "provider": "openai-compatible",
+    "baseUrl": "http://localhost:1234/v1",
+    "model": "qwen2.5-coder-32b",
+    "apiKeyEnv": "OPENAI_API_KEY"
+  },
+  "judge": {
+    "provider": "openai-compatible",
+    "baseUrl": "http://localhost:1234/v1",
+    "model": "llama-3.3-70b",
+    "apiKeyEnv": "OPENAI_API_KEY"
+  },
+  "maxProposalsPerRun": 3,
+  "maxExcerptChars": 500
+}
