@@ -52,18 +52,19 @@ The revert commit enters git history so future `/retro` runs won't oscillate bac
 
 | Command | Behavior |
 |---|---|
-| `/retro` | Collect new sessions since last run → Propose → Judge → auto-commit adopted changes (1 atomic commit each), log rejections to `DECISIONS.md`, reload `pi`, and print a concise summary. Shows a blocking live progress screen (step, active model, elapsed, ETA); **Esc stops and saves a checkpoint** — run `/retro` again to resume. If a checkpoint exists, `/retro` resumes it automatically. |
+| `/retro` | Collect new sessions since last run → Propose → Judge → auto-commit adopted changes (1 atomic commit each), log rejections to `DECISIONS.md`, reload `pi`, and print a summary with the conclusion and per-proposal judge reasons. Shows a blocking live progress screen (step, active model, elapsed, ETA) that previews the proposals under discussion, what is being judged right now, and the latest verdict; **Esc stops and saves a checkpoint** — run `/retro` again to resume. If a checkpoint exists, `/retro` resumes it automatically. The final outcome — including stops and failures — is also persisted as a permanent entry in the session transcript (like tool output), so nothing is lost when the progress screen closes; it survives reloads and session resume. The proposer's proposals and each judge verdict are streamed into the transcript **live** as expandable entries (compact header by default, full rationale/evidence/reasoning on expand, just like pi tool calls/results) — without ever being sent to the main model. |
 | `/retro setup` | Interactive in-`pi` setup wizard for harness repo, optional external git remote, Proposer & Judge models, config, and `AGENTS.md` symlink |
 | `/retro dry-run` | Run Collect → Propose → Judge without committing or advancing the session cursor |
 | `/retro status` | Show harness repo path, proposer/judge models, last run timestamp, and last 5 harness commits |
 | `/retro revert <sha>` | Run `git revert --no-edit <sha>` in the harness repo and reload `pi` |
 | `/retro discard` | Drop the saved checkpoint of an interrupted run (next `/retro` starts fresh) |
+| `/retro reset` | Clear the session cursor (`lastRunIso` + processed map) and any checkpoint so the next `/retro` re-scans **all** sessions. Harness history (adopted commits + `DECISIONS.md`) is preserved, so anti-oscillation stays intact. |
 
 ## How It Works
 
 1. **Collect & Scrub** (`extension/sessions.ts`, `extension/scrub.ts`): Scans new Pi JSONL v3 sessions, walks only the active `parentId` branch, extracts friction signals (tool errors, repeated retries, user corrections, aborts), truncates excerpts, and redacts API keys, JWTs, auth headers, private keys, `.env` secrets, and local usernames.
 2. **Full History Anti-Oscillation** (`extension/history.ts`): Loads the complete git history of `harness/` (including reverts and diffs) plus `harness/DECISIONS.md` (all previously rejected proposals).
-3. **Propose → Judge** (`extension/retro.ts`, `extension/llm.ts`): Model A proposes `0..maxProposalsPerRun` targeted edits (`add`, `update`, `expand`, `shrink`). Model B independently evaluates each proposal for evidence, harness quality, oscillation risk, and path safety.
+3. **Issues → Proposals → Judge** (`extension/retro.ts`, `extension/llm.ts`): Model A first spots a list of generalizable **issues** (problems + evidence), shown to you so you know what's coming. Then, per issue, Model A drafts one **proposal** (solution: `add`/`update`/`expand`/`shrink`) and Model B independently rules on it for evidence, harness quality, oscillation risk, path safety, and token ROI — before the next issue is drafted. Uncapped by default (`maxProposalsPerRun: 0`).
 4. **Apply & Reload** (`extension/harness.ts`, `extension/git.ts`, `extension/index.ts`): Adopted proposals become individual atomic commits on `main`; rejected proposals are logged to `DECISIONS.md` and committed; `pi` reloads automatically.
 
 ## Safety Boundaries

@@ -330,6 +330,11 @@ function listJsonlFiles(dir: string): string[] {
   return results.sort();
 }
 
+/** Number of session files pi-retro would scan (top-level + one project level). */
+export function countSessions(sessionsDir: string): number {
+  return listJsonlFiles(sessionsDir).length;
+}
+
 export function collectSessions(options: CollectSessionsOptions): {
   digests: SessionDigest[];
   processedMap: Record<string, number>;

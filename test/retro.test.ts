@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { loadState, validateConfig, type ModelConfig, type RetroConfig } from "../extension/config.ts";
+import { loadState, saveState, validateConfig, type ModelConfig, type RetroConfig } from "../extension/config.ts";
 import { getRecentCommits } from "../extension/git.ts";
 import piRetroExtension, {
   createPiAuthResolver,
@@ -12,11 +12,15 @@ import piRetroExtension, {
   handleConfigureTool,
   handleRetroCommand,
   inputWithDefault,
+  renderRetroDiscussion,
+  renderRetroEntry,
   type PiCommandContext,
   type PiExtensionAPI,
+  type RetroDiscussionEntryData,
+  type RetroRunEntryData,
 } from "../extension/index.ts";
 import { createFetchLlmClient, extractJson, type LlmClient, type LlmPrompt } from "../extension/llm.ts";
-import { estimateHistoricalSavings, runRetro, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
+import { estimateHistoricalSavings, formatRetroSummary, parseProposals, runRetro, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
 import { ensureSymlink, modelConfigFromRegistry, setupHarnessRepo } from "../extension/setup.ts";
 
 function setupFixture(): {
@@ -83,6 +87,54 @@ function setupFixture(): {
 
   return { rootDir, harnessRepo, sessionsDir, stateFile, configPath, config };
 }
+
+interface TestProposal {
+  id: string;
+  action: string;
+  path: string;
+  title: string;
+  rationale: string;
+  evidence: string[];
+  historyCheck: string;
+  content: string | null;
+}
+
+function firstJsonId(text: string): string | undefined {
+  return text.match(/"id":\s*"([^"]+)"/)?.[1];
+}
+
+/**
+ * Mock LLM for the issue → draft → judge flow, derived from full proposals.
+ * The issue spotter returns one issue per proposal; each draft returns the
+ * matching full proposal; the judge delegates to judgeFn.
+ */
+function twoPhaseLlm(
+  proposals: TestProposal[],
+  judgeFn: (proposal: TestProposal, prompt: LlmPrompt) => string,
+): LlmClient {
+  const issues = proposals.map((p) => ({
+    id: p.id,
+    title: p.title,
+    description: p.rationale,
+    evidence: p.evidence,
+  }));
+  return {
+    async complete(model, prompt) {
+      if (model.model === "proposer-model-a") {
+        if (prompt.system.includes("Issue Spotter")) {
+          return JSON.stringify(issues);
+        }
+        const id = firstJsonId(prompt.user);
+        return JSON.stringify(proposals.find((p) => p.id === id) ?? proposals[0]);
+      }
+      const id = firstJsonId(prompt.user);
+      const p = proposals.find((x) => x.id === id) ?? proposals[0]!;
+      return judgeFn(p, prompt);
+    },
+  };
+}
+
+const adoptVerdict = JSON.stringify({ verdict: "adopt", reason: "ok", oscillationRisk: "none" });
 
 test("validateConfig accepts identical proposer and judge models and rejects invalid timeoutMs", () => {
   const cfg = validateConfig({
@@ -157,61 +209,36 @@ test("runRetro end-to-end: adopts valid proposal, logs rejection, blocks unsafe 
   try {
     const seenPrompts: Array<{ model: string; prompt: LlmPrompt }> = [];
 
+    const e2eProposals: TestProposal[] = [
+      {
+        id: "targeted-tests", action: "update", path: "AGENTS.md", title: "Run targeted tests before full suite",
+        rationale: "Prevents slow timeouts when iterating on one module.",
+        evidence: ["session sess-abc: user corrected agent for running full suite"],
+        historyCheck: "No conflicting commits or rejections.",
+        content: "# Harness\n\nBe concise.\n- Run targeted tests before full suite.\n",
+      },
+      {
+        id: "bloated-rule", action: "add", path: "skills/bloated.md", title: "Add 200-line checklist",
+        rationale: "Maybe useful", evidence: ["session sess-abc: timeout"], historyCheck: "None", content: "# Huge checklist\n",
+      },
+      {
+        id: "escape-attempt", action: "update", path: "../extension/index.ts", title: "Self-edit extension",
+        rationale: "Bad", evidence: ["none"], historyCheck: "none", content: "// pwned",
+      },
+    ];
+    const inner = twoPhaseLlm(e2eProposals, (p) => {
+      if (p.id === "targeted-tests") {
+        return JSON.stringify({ verdict: "adopt", reason: "Directly supported by session friction, concise and general.", oscillationRisk: "none" });
+      }
+      if (p.id === "bloated-rule") {
+        return JSON.stringify({ verdict: "reject", reason: "Adds unnecessary bloat without recurring evidence.", oscillationRisk: "low" });
+      }
+      return "NOT VALID JSON";
+    });
     const mockLlm: LlmClient = {
-      async complete(model: ModelConfig, prompt: LlmPrompt): Promise<string> {
+      async complete(model, prompt, signal) {
         seenPrompts.push({ model: model.model, prompt });
-
-        if (model.model === "proposer-model-a") {
-          return JSON.stringify([
-            {
-              id: "targeted-tests",
-              action: "update",
-              path: "AGENTS.md",
-              title: "Run targeted tests before full suite",
-              rationale: "Prevents slow timeouts when iterating on one module.",
-              evidence: ["session sess-abc: user corrected agent for running full suite"],
-              historyCheck: "No conflicting commits or rejections.",
-              content: "# Harness\n\nBe concise.\n- Run targeted tests before full suite.\n",
-            },
-            {
-              id: "bloated-rule",
-              action: "add",
-              path: "skills/bloated.md",
-              title: "Add 200-line checklist",
-              rationale: "Maybe useful",
-              evidence: ["session sess-abc: timeout"],
-              historyCheck: "None",
-              content: "# Huge checklist\n",
-            },
-            {
-              id: "escape-attempt",
-              action: "update",
-              path: "../extension/index.ts",
-              title: "Self-edit extension",
-              rationale: "Bad",
-              evidence: ["none"],
-              historyCheck: "none",
-              content: "// pwned",
-            },
-          ]);
-        }
-
-        // Judge model
-        if (prompt.user.includes("targeted-tests")) {
-          return JSON.stringify({
-            verdict: "adopt",
-            reason: "Directly supported by session friction, concise and general.",
-            oscillationRisk: "none",
-          });
-        }
-        if (prompt.user.includes("bloated-rule")) {
-          return JSON.stringify({
-            verdict: "reject",
-            reason: "Adds unnecessary bloat without recurring evidence.",
-            oscillationRisk: "low",
-          });
-        }
-        return "NOT VALID JSON";
+        return inner.complete(model, prompt, signal);
       },
     };
 
@@ -269,40 +296,20 @@ test("runRetro end-to-end: adopts valid proposal, logs rejection, blocks unsafe 
 test("runRetro fails closed when Judge throws network error or returns malformed JSON", async () => {
   const fx = setupFixture();
   try {
-    const failingJudgeLlm: LlmClient = {
-      async complete(model: ModelConfig): Promise<string> {
-        if (model.model === "proposer-model-a") {
-          return JSON.stringify([
-            {
-              id: "p1",
-              action: "update",
-              path: "AGENTS.md",
-              title: "Change 1",
-              rationale: "R1",
-              evidence: ["e1"],
-              historyCheck: "ok",
-              content: "# Changed 1\n",
-            },
-            {
-              id: "p2",
-              action: "update",
-              path: "AGENTS.md",
-              title: "Change 2",
-              rationale: "R2",
-              evidence: ["e2"],
-              historyCheck: "ok",
-              content: "# Changed 2\n",
-            },
-          ]);
-        }
-        // First judge call returns malformed JSON, second throws network error
+    let callCount = 0;
+    const failingJudgeLlm = twoPhaseLlm(
+      [
+        { id: "p1", action: "update", path: "AGENTS.md", title: "Change 1", rationale: "R1", evidence: ["e1"], historyCheck: "ok", content: "# Changed 1\n" },
+        { id: "p2", action: "update", path: "AGENTS.md", title: "Change 2", rationale: "R2", evidence: ["e2"], historyCheck: "ok", content: "# Changed 2\n" },
+      ],
+      () => {
+        // First judge call returns malformed JSON (retried), then network errors.
         if (callCount++ === 0) {
           return "I think maybe adopt?";
         }
         throw new Error("ECONNREFUSED");
       },
-    };
-    let callCount = 0;
+    );
 
     const result = await runRetro(fx.config, { llm: failingJudgeLlm });
     assert.equal(result.adopted.length, 0);
@@ -442,15 +449,59 @@ test("modelConfigFromRegistry keeps the pi provider id for credential resolution
   assert.equal(cfg.model, "qwen4-max-preview");
 });
 
+test("maxProposalsPerRun 0 means unlimited: parse all proposals and judge every one", async () => {
+  // validateConfig accepts 0 (unlimited) and rejects negatives.
+  const base = {
+    sessionsDir: "/tmp/s",
+    stateFile: "/tmp/st.json",
+    proposer: { provider: "openai-compatible", baseUrl: "http://localhost:1234/v1", model: "m" },
+    judge: { provider: "openai-compatible", baseUrl: "http://localhost:1234/v1", model: "m" },
+  };
+  assert.equal(validateConfig({ ...base, maxProposalsPerRun: 0 }).maxProposalsPerRun, 0);
+  assert.equal(validateConfig(base).maxProposalsPerRun, 0, "default is unlimited");
+  assert.throws(() => validateConfig({ ...base, maxProposalsPerRun: -1 }), /maxProposalsPerRun/);
+
+  // parseProposals keeps every item when unlimited, slices when capped.
+  const five = JSON.stringify(
+    [1, 2, 3, 4, 5].map((n) => ({
+      id: `p${n}`, action: "add", path: `skills/f${n}.md`, title: `T${n}`, rationale: "R",
+      evidence: ["session sess-abc: x"], historyCheck: "none", content: `# F${n}\n`,
+    })),
+  );
+  assert.equal(parseProposals(five, 0).length, 5);
+  assert.equal(parseProposals(five, 2).length, 2);
+
+  // End-to-end: an unlimited run judges and adopts all 4 proposals (no cap).
+  const fx = setupFixture();
+  try {
+    const config = { ...fx.config, maxProposalsPerRun: 0 };
+    const fourProposals: TestProposal[] = [1, 2, 3, 4].map((n) => ({
+      id: `p${n}`, action: "add", path: `skills/f${n}.md`, title: `T${n}`, rationale: "R",
+      evidence: ["session sess-abc: x"], historyCheck: "none", content: `# F${n}\n`,
+    }));
+    let judgeCalls = 0;
+    const llm = twoPhaseLlm(fourProposals, () => {
+      judgeCalls++;
+      return adoptVerdict;
+    });
+    const result = await runRetro(config, { dryRun: true, llm });
+    assert.equal(result.proposalsReceived, 4);
+    assert.equal(result.adopted.length, 4);
+    assert.equal(judgeCalls, 4, "every proposal is judged, not just the first 3");
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
 test("runRetro emits progress phases with steps and measured call durations", async () => {
   const fx = setupFixture();
   try {
     const events: RetroProgress[] = [];
     const llm: LlmClient = { async complete() { return "[]"; } };
     await runRetro(fx.config, { dryRun: true, llm, onProgress: (p) => events.push(p) });
-    assert.deepEqual(events.map((e) => e.phase), ["collect", "history", "propose", "apply"]);
+    assert.deepEqual(events.map((e) => e.phase), ["collect", "history", "issues", "apply"]);
     assert.equal(events[2]?.step, 1);
-    assert.equal(events[2]?.totalSteps, 2 + fx.config.maxProposalsPerRun);
+    assert.equal(events[2]?.totalSteps, 2);
     assert.equal(events[2]?.timeoutMs, 120000);
     assert.equal(events[3]?.remainingCalls, 0);
     assert.ok(events[3]?.avgCallMs !== undefined);
@@ -459,20 +510,20 @@ test("runRetro emits progress phases with steps and measured call durations", as
   }
 });
 
-test("formatRetroStatus shows step, elapsed, and ETA or timeout cap", () => {
-  const base: RetroProgress = { phase: "judge", label: "judging 1/2", step: 2, totalSteps: 4, remainingCalls: 2 };
-  assert.equal(formatRetroStatus(base, 5000), "retro 2/4 · judging 1/2 · 5s");
+test("formatRetroStatus shows phase label, elapsed, and ETA or timeout cap", () => {
+  const base: RetroProgress = { phase: "judge", label: "judging proposal 1/2", step: 2, totalSteps: 4, remainingCalls: 2 };
+  assert.equal(formatRetroStatus(base, 5000), "retro · judging proposal 1/2 · 5s");
   assert.equal(
     formatRetroStatus({ ...base, timeoutMs: 120000 }, 5000),
-    "retro 2/4 · judging 1/2 · 5s · max 120s/call",
+    "retro · judging proposal 1/2 · 5s · max 120s/call",
   );
   assert.equal(
     formatRetroStatus({ ...base, avgCallMs: 30000 }, 5000),
-    "retro 2/4 · judging 1/2 · 5s · ~55s left",
+    "retro · judging proposal 1/2 · 5s · ~55s left",
   );
   assert.equal(
     formatRetroStatus({ ...base, remainingCalls: 0, avgCallMs: 30000 }, 5000),
-    "retro 2/4 · judging 1/2 · 5s",
+    "retro · judging proposal 1/2 · 5s",
   );
 });
 
@@ -502,7 +553,7 @@ test("extractJson failure is descriptive and scrubs secrets in the snippet", () 
   }
 });
 
-test("runRetro retries proposer once on invalid JSON and succeeds", async () => {
+test("runRetro retries issue spotter once on invalid JSON and succeeds", async () => {
   const fx = setupFixture();
   try {
     let calls = 0;
@@ -520,7 +571,7 @@ test("runRetro retries proposer once on invalid JSON and succeeds", async () => 
   }
 });
 
-test("runRetro fails with a descriptive error when proposer JSON stays invalid", async () => {
+test("runRetro fails with a descriptive error when issue JSON stays invalid", async () => {
   const fx = setupFixture();
   try {
     const llm: LlmClient = {
@@ -537,7 +588,7 @@ test("runRetro fails with a descriptive error when proposer JSON stays invalid",
   }
 });
 
-const checkpointProposals = JSON.stringify([
+const checkpointProposalList: TestProposal[] = [
   {
     id: "p1", action: "update", path: "AGENTS.md", title: "Rule one", rationale: "R",
     evidence: ["session sess-abc: friction one"], historyCheck: "none", content: "# Harness\n\n- rule one\n",
@@ -546,7 +597,11 @@ const checkpointProposals = JSON.stringify([
     id: "p2", action: "add", path: "skills/two.md", title: "Rule two", rationale: "R",
     evidence: ["session sess-abc: friction two"], historyCheck: "none", content: "# Two\n",
   },
-]);
+];
+const checkpointProposals = JSON.stringify(checkpointProposalList);
+const checkpointIssues = checkpointProposalList.map((p) => ({
+  id: p.id, title: p.title, description: p.rationale, evidence: p.evidence,
+}));
 
 test("runRetro saves checkpoint on abort and resumes to completion", async () => {
   const fx = setupFixture();
@@ -554,21 +609,24 @@ test("runRetro saves checkpoint on abort and resumes to completion", async () =>
     const controller = new AbortController();
     let judgeCalls = 0;
     const abortingLlm: LlmClient = {
-      async complete(model, _prompt, signal) {
+      async complete(model, prompt, signal) {
         if (model.model === "proposer-model-a") {
-          return checkpointProposals;
+          if (prompt.system.includes("Issue Spotter")) {
+            return JSON.stringify(checkpointIssues);
+          }
+          return JSON.stringify(checkpointProposalList.find((p) => p.id === firstJsonId(prompt.user)));
         }
         judgeCalls++;
         if (judgeCalls === 2) {
           controller.abort();
         }
         signal?.throwIfAborted();
-        return JSON.stringify({ verdict: "adopt", reason: "ok", oscillationRisk: "none" });
+        return adoptVerdict;
       },
     };
     await assert.rejects(() => runRetro(fx.config, { llm: abortingLlm, signal: controller.signal }));
 
-    // p1 adopted & committed; p2 pending; session cursor NOT advanced
+    // p1 adopted & committed; p2 issue pending; session cursor NOT advanced
     const cp = loadCheckpoint(fx.config.stateFile);
     assert.ok(cp);
     assert.equal(cp.pending.length, 1);
@@ -577,13 +635,16 @@ test("runRetro saves checkpoint on abort and resumes to completion", async () =>
     assert.equal(loadState(fx.config.stateFile).lastRunIso, null);
     assert.equal(getRecentCommits(fx.harnessRepo, 10).length, 2);
 
-    // Resume: proposer must not run again; remaining proposal is judged and committed
+    // Resume: issue spotter must not run again; the pending issue is drafted, judged, committed.
     const resumeLlm: LlmClient = {
-      async complete(model) {
+      async complete(model, prompt) {
         if (model.model === "proposer-model-a") {
-          throw new Error("proposer must not run on resume");
+          if (prompt.system.includes("Issue Spotter")) {
+            throw new Error("issue spotter must not run on resume");
+          }
+          return JSON.stringify(checkpointProposalList.find((p) => p.id === firstJsonId(prompt.user)));
         }
-        return JSON.stringify({ verdict: "adopt", reason: "ok", oscillationRisk: "none" });
+        return adoptVerdict;
       },
     };
     const result = await runRetro(fx.config, { llm: resumeLlm });
@@ -597,7 +658,7 @@ test("runRetro saves checkpoint on abort and resumes to completion", async () =>
   }
 });
 
-test("abort during proposer leaves no checkpoint and no state", async () => {
+test("abort during issue spotting leaves no checkpoint and no state", async () => {
   const fx = setupFixture();
   try {
     const controller = new AbortController();
@@ -619,16 +680,301 @@ test("abort during proposer leaves no checkpoint and no state", async () => {
 test("dry-run never writes checkpoints", async () => {
   const fx = setupFixture();
   try {
-    const llm: LlmClient = {
-      async complete(model) {
-        return model.model === "proposer-model-a"
-          ? checkpointProposals
-          : JSON.stringify({ verdict: "adopt", reason: "ok", oscillationRisk: "none" });
-      },
-    };
+    const llm = twoPhaseLlm(checkpointProposalList, () => adoptVerdict);
     await runRetro(fx.config, { dryRun: true, llm });
     assert.equal(loadCheckpoint(fx.config.stateFile), null);
   } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("runRetro progress previews issues, shows draft/judge focus, and announces decisions", async () => {
+  const fx = setupFixture();
+  try {
+    const events: RetroProgress[] = [];
+    const llm = twoPhaseLlm(checkpointProposalList, () =>
+      JSON.stringify({ verdict: "reject", reason: "One-off issue, not generalizable.", oscillationRisk: "low" }),
+    );
+    await runRetro(fx.config, { dryRun: true, llm, onProgress: (p) => events.push(p) });
+
+    const previewEvent = events.find((e) => e.label.includes("found 2 issue(s)"));
+    assert.ok(previewEvent, "issue preview emitted after spotting");
+    assert.ok(previewEvent.preview?.some((l) => l.includes("Rule one")));
+    assert.ok(previewEvent.preview?.some((l) => l.includes("Rule two")));
+
+    const draftEvents = events.filter((e) => e.phase === "draft");
+    assert.equal(draftEvents.length, 2);
+    assert.ok(draftEvents[0]?.focus?.includes("Rule one"));
+
+    const judgeEvents = events.filter((e) => e.phase === "judge");
+    assert.equal(judgeEvents.length, 2);
+    assert.ok(judgeEvents[0]?.focus?.includes("Rule one"), "first judge call shows what is judged");
+    assert.ok(judgeEvents[0]?.preview?.length === 2);
+    assert.ok(judgeEvents[1]?.focus?.includes("Rule two"));
+    assert.ok(judgeEvents[1]?.outcome?.startsWith("rejected: Rule one"), "previous decision stays visible");
+
+    const decisions = events.filter((e) => e.label.startsWith("rejected "));
+    assert.equal(decisions.length, 2);
+    assert.ok(decisions[0]?.outcome?.includes("One-off issue"));
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("formatRetroSummary states the conclusion and shows judge reasons for adopted and rejected", () => {
+  const longReason = `Strong evidence and affordable token cost. ${"filler ".repeat(60)}But the content silently DELETES the secrets safety rule — reject.`;
+  const summary = formatRetroSummary({
+    dryRun: false,
+    sessionsScanned: 3,
+    proposalsReceived: 2,
+    adopted: [{ id: "a", action: "add", path: "skills/x.md", title: "Add skill", sha: "abc1234", reason: "Recurring friction, cheap on-demand file." }],
+    rejected: [{ id: "b", path: "AGENTS.md", title: "Heavy guardrails", reason: longReason, oscillationRisk: "none", decisionSha: "def5678" }],
+    skipped: [],
+  });
+  assert.ok(summary.includes("Conclusion: 1 change(s) adopted and committed"));
+  assert.ok(summary.includes("1 rejection(s) logged in DECISIONS.md"));
+  assert.ok(summary.includes("+ [add] Add skill [skills/x.md] (abc1234)"));
+  assert.ok(summary.includes("judge: Recurring friction"));
+  assert.ok(summary.includes("- [reject/none] Heavy guardrails [AGENTS.md]"), "rejections shown in real runs too");
+  assert.ok(summary.includes("Strong evidence and affordable token cost"));
+  assert.ok(summary.includes("silently DELETES the secrets safety rule"), "decisive tail of a verbose reason survives truncation");
+  assert.ok(summary.includes("…"), "long reason truncated");
+  assert.ok(!summary.includes("filler ".repeat(30)), "truncation keeps the summary short");
+  assert.ok(summary.includes("Full reasons: git log and DECISIONS.md"));
+
+  const noneAdopted = formatRetroSummary({
+    dryRun: false,
+    sessionsScanned: 2,
+    proposalsReceived: 1,
+    adopted: [],
+    rejected: [{ id: "b", path: "AGENTS.md", title: "T", reason: "one-off", oscillationRisk: "none", decisionSha: null }],
+    skipped: [],
+  });
+  assert.ok(noneAdopted.includes("Conclusion: no changes adopted — harness unchanged."));
+
+  const noProposals = formatRetroSummary({
+    dryRun: false,
+    sessionsScanned: 2,
+    proposalsReceived: 0,
+    adopted: [],
+    rejected: [],
+    skipped: [],
+  });
+  assert.ok(noProposals.includes("Conclusion: no generalizable friction found"));
+
+  const dryRun = formatRetroSummary({
+    dryRun: true,
+    sessionsScanned: 2,
+    proposalsReceived: 1,
+    adopted: [{ id: "a", action: "add", path: "skills/x.md", title: "T", sha: null, reason: "ok" }],
+    rejected: [],
+    skipped: [],
+  });
+  assert.ok(dryRun.includes("would be adopted (dry-run — nothing committed)"));
+});
+
+test("/retro progress screen renders the discussion preview and judge focus live", async () => {
+  const fx = setupFixture();
+  const originalFetch = globalThis.fetch;
+  try {
+    let component: { render(width: number): string[] } | undefined;
+    const capturedDuringJudge: string[] = [];
+    const notifications: string[] = [];
+    const okResponse = (data: unknown) =>
+      ({ ok: true, json: async () => data }) as Response;
+    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; messages?: Array<{ content?: string }> };
+      if (body.model === "judge-model-b") {
+        // Capture the live screen while the judge is "thinking"
+        capturedDuringJudge.push(component?.render(160).join("\n") ?? "");
+        return okResponse({
+          content: [{ type: "text", text: JSON.stringify({ verdict: "reject", reason: "One-off issue, not generalizable.", oscillationRisk: "none" }) }],
+        });
+      }
+      const system = body.messages?.[0]?.content ?? "";
+      const user = body.messages?.[1]?.content ?? "";
+      if (system.includes("Issue Spotter")) {
+        return okResponse({ choices: [{ message: { content: JSON.stringify(checkpointIssues) } }] });
+      }
+      const p = checkpointProposalList.find((x) => x.id === firstJsonId(user));
+      return okResponse({ choices: [{ message: { content: JSON.stringify(p) } }] });
+    }) as typeof fetch;
+
+    const ctx: PiCommandContext = {
+      ui: {
+        notify(message) {
+          notifications.push(message);
+        },
+        custom(factory) {
+          let resolveDone: (value?: unknown) => void = () => {};
+          const promise = new Promise<unknown>((resolve) => {
+            resolveDone = resolve;
+          });
+          component = factory(
+            { requestRender() {} },
+            undefined,
+            { matches: () => false },
+            (value) => resolveDone(value),
+          );
+          return promise;
+        },
+      },
+      async reload() {},
+    };
+
+    await handleRetroCommand("dry-run", ctx, fx.configPath);
+    assert.equal(capturedDuringJudge.length, 2);
+    assert.ok(capturedDuringJudge[0]?.includes("Issues found — proposals being drafted:"));
+    assert.ok(capturedDuringJudge[0]?.includes("[p1] Rule one"));
+    assert.ok(capturedDuringJudge[0]?.includes("[p2] Rule two"));
+    assert.ok(capturedDuringJudge[0]?.includes("Judging now: [update] Rule one"));
+    assert.ok(capturedDuringJudge[1]?.includes("Judging now: [add] Rule two"));
+    assert.ok(capturedDuringJudge[1]?.includes("Last decision: rejected: Rule one"), "previous verdict stays visible");
+    assert.ok(notifications.some((n) => n.includes("Conclusion: no changes adopted")));
+    assert.ok(notifications.some((n) => n.includes("One-off issue, not generalizable.")));
+  } finally {
+    globalThis.fetch = originalFetch;
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("/retro persists the run outcome as a durable transcript entry (completed, stopped, failed)", async () => {
+  const fx = setupFixture();
+  const originalFetch = globalThis.fetch;
+  try {
+    const entries: Array<{ type: string; data: unknown }> = [];
+    const appendEntry = (type: string, data: unknown) => entries.push({ type, data });
+    const runEntries = () =>
+      entries.filter((e) => e.type === "pi-retro-run").map((e) => e.data as RetroRunEntryData);
+    const discussionEntries = () =>
+      entries
+        .filter((e) => e.type === "pi-retro-discussion")
+        .map((e) => e.data as RetroDiscussionEntryData);
+    const okResponse = (data: unknown) => ({ ok: true, json: async () => data }) as Response;
+    let component: { handleInput(data: string): void } | undefined;
+    const ctx: PiCommandContext = {
+      ui: {
+        notify() {},
+        custom(factory) {
+          let resolveDone: (value?: unknown) => void = () => {};
+          const promise = new Promise<unknown>((resolve) => {
+            resolveDone = resolve;
+          });
+          component = factory(
+            { requestRender() {} },
+            undefined,
+            { matches: (_data, id) => id === "tui.select.cancel" },
+            (value) => resolveDone(value),
+          );
+          return promise;
+        },
+      },
+      async reload() {},
+    };
+    const judgeResponse = () =>
+      okResponse({
+        content: [{ type: "text", text: JSON.stringify({ verdict: "reject", reason: "one-off", oscillationRisk: "none" }) }],
+      });
+    const proposerResponse = (body: { messages?: Array<{ content?: string }> }) => {
+      const system = body.messages?.[0]?.content ?? "";
+      const user = body.messages?.[1]?.content ?? "";
+      if (system.includes("Issue Spotter")) {
+        return okResponse({ choices: [{ message: { content: JSON.stringify(checkpointIssues) } }] });
+      }
+      const p = checkpointProposalList.find((x) => x.id === firstJsonId(user));
+      return okResponse({ choices: [{ message: { content: JSON.stringify(p) } }] });
+    };
+
+    // 1. Completed dry-run: entry carries the full summary
+    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; messages?: Array<{ content?: string }> };
+      return body.model === "judge-model-b" ? judgeResponse() : proposerResponse(body);
+    }) as typeof fetch;
+    await handleRetroCommand("dry-run", ctx, fx.configPath, undefined, appendEntry);
+    const runs1 = runEntries();
+    assert.equal(runs1.length, 1);
+    assert.equal(runs1[0]?.status, "completed");
+    assert.equal(runs1[0]?.dryRun, true);
+    assert.ok(runs1[0]?.timestamp);
+    assert.ok(runs1[0]?.text.includes("Conclusion:"));
+
+    // Live discussion stream: start + issues + (draft + verdict) x2
+    const disc1 = discussionEntries();
+    assert.equal(disc1.length, 6);
+    assert.equal(disc1[0]?.kind, "start");
+    assert.equal(disc1[0]?.sessionsScanned, 1);
+    assert.equal(disc1[1]?.kind, "issues");
+    assert.equal(disc1[1]?.issues?.length, 2);
+    assert.equal(disc1[2]?.kind, "draft");
+    assert.equal(disc1[3]?.kind, "verdict");
+    assert.equal(disc1[3]?.verdict, "reject");
+    assert.equal(disc1[4]?.kind, "draft");
+    assert.equal(disc1[5]?.kind, "verdict");
+
+    // The registered renderers turn entries back into transcript lines
+    const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+    const rendered = renderRetroEntry(
+      { type: "custom", customType: "pi-retro-run", data: runs1[0] },
+      theme,
+    );
+    assert.ok(rendered);
+    const lines = rendered.render(120).join("\n");
+    assert.ok(lines.includes("pi-retro"));
+    assert.ok(lines.includes("Conclusion: no changes adopted"));
+    assert.equal(renderRetroEntry({ type: "custom", customType: "pi-retro-run" }, theme), undefined);
+
+    // Discussion renderer: reasoning visible by default, evidence/raw on expand
+    const startLines = renderRetroDiscussion(
+      { type: "custom", customType: "pi-retro-discussion", data: disc1[0] },
+      { expanded: false },
+      theme,
+    )!.render(120).join("\n");
+    assert.ok(startLines.includes("pi-retro started"));
+    assert.ok(startLines.includes("proposer: proposer-model-a"));
+    const issueEntry = { type: "custom" as const, customType: "pi-retro-discussion", data: disc1[1] };
+    const issueCollapsed = renderRetroDiscussion(issueEntry, { expanded: false }, theme)!.render(120).join("\n");
+    assert.ok(issueCollapsed.includes("pi-retro found 2 issues"));
+    assert.ok(issueCollapsed.includes("[p1] Rule one"));
+    assert.ok(issueCollapsed.includes("problem: R"));
+    assert.ok(!issueCollapsed.includes("evidence:"), "issue evidence deferred to expand");
+    const issueExpanded = renderRetroDiscussion(issueEntry, { expanded: true }, theme)!.render(120).join("\n");
+    assert.ok(issueExpanded.includes("evidence: session sess-abc"));
+    const draftEntry = { type: "custom" as const, customType: "pi-retro-discussion", data: disc1[2] };
+    const draftLines = renderRetroDiscussion(draftEntry, { expanded: false }, theme)!.render(120).join("\n");
+    assert.ok(draftLines.includes("pi-retro drafted proposal"));
+    assert.ok(draftLines.includes("[update] Rule one"));
+    assert.ok(draftLines.includes("why: R"));
+    assert.ok(draftLines.includes("addresses issue: Rule one"));
+    const verdictLines = renderRetroDiscussion(
+      { type: "custom", customType: "pi-retro-discussion", data: disc1[3] },
+      { expanded: true },
+      theme,
+    )!.render(120).join("\n");
+    assert.ok(verdictLines.includes("rejected"));
+    assert.ok(verdictLines.includes("Rule one"));
+    assert.ok(verdictLines.includes("reason: one-off"));
+
+    // 2. Esc during a judge call: stopped entry instead of vanishing output
+    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; messages?: Array<{ content?: string }> };
+      if (body.model === "judge-model-b") {
+        component?.handleInput("escape");
+        return judgeResponse();
+      }
+      return proposerResponse(body);
+    }) as typeof fetch;
+    await handleRetroCommand("dry-run", ctx, fx.configPath, undefined, appendEntry);
+    assert.equal(runEntries()[1]?.status, "stopped");
+    assert.ok(runEntries()[1]?.text.includes("stopped"));
+
+    // 3. Crash (proposer JSON stays invalid): failed entry with the error
+    globalThis.fetch = (async () =>
+      okResponse({ choices: [{ message: { content: "not json at all" } }] })) as typeof fetch;
+    await handleRetroCommand("dry-run", ctx, fx.configPath, undefined, appendEntry);
+    assert.equal(runEntries()[2]?.status, "failed");
+    assert.ok(runEntries()[2]?.text.includes("pi-retro failed:"));
+  } finally {
+    globalThis.fetch = originalFetch;
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }
 });
@@ -694,7 +1040,7 @@ test("/retro discard clears a saved checkpoint", async () => {
   const fx = setupFixture();
   try {
     saveCheckpoint(fx.config.stateFile, {
-      version: 1,
+      version: 2,
       nowIso: new Date().toISOString(),
       sessionsScanned: 1,
       totalProposals: 1,
@@ -715,12 +1061,68 @@ test("/retro discard clears a saved checkpoint", async () => {
   }
 });
 
+test("/retro reset clears the session cursor and checkpoint so all sessions re-scan", async () => {
+  const fx = setupFixture();
+  try {
+    // Simulate a prior run that processed the fixture session, plus an interrupted checkpoint.
+    saveState(fx.config.stateFile, {
+      lastRunIso: "2026-11-24T23:30:30.667Z",
+      processedSessions: { [path.join(fx.sessionsDir, "my-project", "sess-abc.jsonl")]: 123 },
+    });
+    saveCheckpoint(fx.config.stateFile, {
+      version: 2,
+      nowIso: new Date().toISOString(),
+      sessionsScanned: 1,
+      totalProposals: 1,
+      pending: [],
+      adopted: [],
+      rejected: [],
+      skipped: [],
+    });
+    const notifications: string[] = [];
+    const ctx: PiCommandContext = {
+      ui: { notify(msg) { notifications.push(msg); } },
+      async reload() {},
+    };
+    await handleRetroCommand("reset", ctx, fx.configPath);
+
+    const state = loadState(fx.config.stateFile);
+    assert.equal(state.lastRunIso, null);
+    assert.deepEqual(state.processedSessions, {});
+    assert.equal(loadCheckpoint(fx.config.stateFile), null);
+    assert.ok(notifications[0]?.includes("reset"));
+    assert.ok(notifications[0]?.includes("re-scans all 1 session"), "reports the full session count");
+    assert.ok(notifications[0]?.includes("preserved"), "harness history is kept");
+
+    // After reset, a dry-run sees the session again (proposer is consulted).
+    let proposerCalls = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+      if (body.model !== "judge-model-b") {
+        proposerCalls++;
+      }
+      return { ok: true, json: async () => ({ choices: [{ message: { content: "[]" } }] }) } as Response;
+    }) as typeof fetch;
+    try {
+      await handleRetroCommand("dry-run", ctx, fx.configPath);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(proposerCalls, 1, "reset made the previously-processed session new again");
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
 test("pi extension registers resources_discover, /retro status, and /retro revert with reload", async () => {
   const fx = setupFixture();
   try {
     // Register extension with mock pi API
     let discoverHandler: (() => unknown) | undefined;
     let commandRegistered = false;
+    let entryRendererRegistered = false;
+    let discussionRendererRegistered = false;
     const mockPi: PiExtensionAPI = {
       on(event, handler) {
         if (event === "resources_discover") {
@@ -732,10 +1134,20 @@ test("pi extension registers resources_discover, /retro status, and /retro rever
           commandRegistered = true;
         }
       },
+      registerEntryRenderer(type) {
+        if (type === "pi-retro-run") {
+          entryRendererRegistered = true;
+        }
+        if (type === "pi-retro-discussion") {
+          discussionRendererRegistered = true;
+        }
+      },
     };
     piRetroExtension(mockPi);
     assert.ok(discoverHandler);
     assert.equal(commandRegistered, true);
+    assert.equal(entryRendererRegistered, true, "transcript renderer registered for durable run entries");
+    assert.equal(discussionRendererRegistered, true, "transcript renderer registered for live discussion");
 
     // Test /retro status
     const notifications: Array<{ msg: string; level?: string }> = [];
@@ -990,40 +1402,24 @@ test("runRetro enforces maxAgentsMdTokens budget, allows shrinking, and passes b
     });
 
     const seenJudgePrompts: string[] = [];
-    const mockLlm: LlmClient = {
-      async complete(model, prompt) {
-        if (model.model === "proposer-model-a") {
-          return JSON.stringify([
-            {
-              id: "bloated-agents",
-              action: "expand",
-              path: "AGENTS.md",
-              title: "Huge wall of text in AGENTS.md",
-              rationale: "Run targeted tests before full suite to prevent timeout.",
-              evidence: ["session sess-abc: timeout running full suite"],
-              historyCheck: "ok",
-              content: "# Harness\n\n" + "Very verbose prose about tests. ".repeat(30),
-            },
-            {
-              id: "terse-agents",
-              action: "update",
-              path: "AGENTS.md",
-              title: "Run targeted tests before full suite",
-              rationale: "Avoid timeout running full suite.",
-              evidence: ["session sess-abc: timeout running full suite"],
-              historyCheck: "ok",
-              content: "# Harness\n\n- Run targeted tests first.\n",
-            },
-          ]);
-        }
-        seenJudgePrompts.push(prompt.user);
-        return JSON.stringify({
-          verdict: "adopt",
-          reason: "Terse and high ROI.",
-          oscillationRisk: "none",
-        });
+    const budgetProposals: TestProposal[] = [
+      {
+        id: "bloated-agents", action: "expand", path: "AGENTS.md", title: "Huge wall of text in AGENTS.md",
+        rationale: "Run targeted tests before full suite to prevent timeout.",
+        evidence: ["session sess-abc: timeout running full suite"], historyCheck: "ok",
+        content: "# Harness\n\n" + "Very verbose prose about tests. ".repeat(30),
       },
-    };
+      {
+        id: "terse-agents", action: "update", path: "AGENTS.md", title: "Run targeted tests before full suite",
+        rationale: "Avoid timeout running full suite.",
+        evidence: ["session sess-abc: timeout running full suite"], historyCheck: "ok",
+        content: "# Harness\n\n- Run targeted tests first.\n",
+      },
+    ];
+    const mockLlm = twoPhaseLlm(budgetProposals, (_p, prompt) => {
+      seenJudgePrompts.push(prompt.user);
+      return JSON.stringify({ verdict: "adopt", reason: "Terse and high ROI.", oscillationRisk: "none" });
+    });
 
     const result = await runRetro(tightConfig, { dryRun: true, llm: mockLlm });
     assert.equal(result.skipped.length, 1);

@@ -7,10 +7,12 @@
 ```mermaid
 flowchart LR
     S["Pi v3 Sessions<br/>(*.jsonl)"] --> C["1. Collect & Scrub<br/>(sessions.ts + scrub.ts)"]
-    H["Harness Git Repo<br/>(history.ts + harness.ts)"] --> P["2. Proposer<br/>(Model A)"]
-    C --> P
-    P --> G["3. Path Safety Check<br/>(harness.ts)"]
-    G --> J["4. Judge<br/>(Model B != A)"]
+    H["Harness Git Repo<br/>(history.ts + harness.ts)"] --> I["2. Issue Spotter<br/>(Model A)"]
+    C --> I
+    I -->|"issue list (shown to user)"| P["3. Draft one Proposal per issue<br/>(Model A)"]
+    H --> P
+    P --> G["4. Path Safety Check<br/>(harness.ts)"]
+    G --> J["5. Judge<br/>(Model B)"]
     H --> J
     C --> J
     J -->|adopt| A["Atomic Commit on main<br/>(git.ts)"]
@@ -75,27 +77,43 @@ If the full diff log exceeds `maxHistoryChars` (default `60,000`), `loadHarnessH
 
 ---
 
-## Stage 3: Proposer & Judge Contracts
+## Stage 3: Issue Spotter, Proposer & Judge Contracts
 
-Implemented in `extension/retro.ts` and `extension/llm.ts`.
+Implemented in `extension/retro.ts` and `extension/llm.ts`. Model A runs in **two phases**:
 
-### Proposer (Model A) Output Schema
+1. **Issue spotting** — collect a list of distinct, generalizable *problems* (with session evidence), not solutions. The count and list are shown to the user before any drafting begins, so they know what is coming.
+2. **Drafting** — for each issue, in order, draft one complete *proposal* (solution); the Judge rules on it before the next issue is drafted.
 
-The Proposer must return a strict JSON array of `0` to `maxProposalsPerRun` objects (returning `[]` is explicitly encouraged when sessions show no generalizable friction):
+### Issue Spotter (Model A, phase 1) Output Schema
+
+A strict JSON array of `0` to `maxProposalsPerRun` issues (`0` = unlimited; `[]` is encouraged when there is no generalizable friction). Issues describe the problem only — no file, action, or solution:
 
 ```json
 [
   {
-    "id": "tighten-test-rule",
-    "action": "update",
-    "path": "AGENTS.md",
-    "title": "Run targeted tests before full suite",
-    "rationale": "Avoids slow timeouts when iterating on a single module.",
-    "evidence": ["session abc: user corrected agent for running full suite"],
-    "historyCheck": "No prior commit or rejected decision conflicts with this.",
-    "content": "<full new file content, or null to delete>"
+    "id": "full-suite-timeouts",
+    "title": "Agent runs the full test suite and times out",
+    "description": "Recurring across projects: iterating on one module triggers the whole suite, causing slow timeouts and user corrections.",
+    "evidence": ["session abc: user corrected agent for running full suite"]
   }
 ]
+```
+
+### Proposer (Model A, phase 2) Output Schema
+
+For each issue the Proposer returns a single strict JSON object — the full proposal (solution), choosing the action and path itself:
+
+```json
+{
+  "id": "tighten-test-rule",
+  "action": "update",
+  "path": "AGENTS.md",
+  "title": "Run targeted tests before full suite",
+  "rationale": "Avoids slow timeouts when iterating on a single module.",
+  "evidence": ["session abc: user corrected agent for running full suite"],
+  "historyCheck": "No prior commit or rejected decision conflicts with this.",
+  "content": "<full new file content, or null to delete>"
+}
 ```
 
 Allowed `action` values: `"add"`, `"update"`, `"expand"`, `"shrink"`.

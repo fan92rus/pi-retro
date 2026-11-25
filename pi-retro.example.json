@@ -14,7 +14,7 @@
     "model": "llama-3.3-70b",
     "apiKeyEnv": "OPENAI_API_KEY"
   },
-  "maxProposalsPerRun": 3,
+  "maxProposalsPerRun": 0,
   "maxExcerptChars": 500,
   "maxAgentsMdTokens": 400,
   "maxHistoryCheckSessions": 10

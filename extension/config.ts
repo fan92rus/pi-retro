@@ -37,7 +37,7 @@ export interface RetroState {
 
 export const DEFAULT_CONFIG_PATH = "~/.pi/agent/pi-retro.json";
 export const DEFAULT_HARNESS_REPO = "~/.pi/agent/pi-retro-harness";
-export const DEFAULT_MAX_PROPOSALS = 3;
+export const DEFAULT_MAX_PROPOSALS = 0;
 export const DEFAULT_MAX_EXCERPT_CHARS = 500;
 export const DEFAULT_MAX_HISTORY_CHARS = 60_000;
 export const DEFAULT_MAX_AGENTS_MD_TOKENS = 400;
@@ -160,10 +160,9 @@ export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
     if (
       typeof raw.maxProposalsPerRun !== "number" ||
       !Number.isInteger(raw.maxProposalsPerRun) ||
-      raw.maxProposalsPerRun < 1 ||
-      raw.maxProposalsPerRun > 20
+      raw.maxProposalsPerRun < 0
     ) {
-      throw new Error("Invalid config.maxProposalsPerRun: expected an integer between 1 and 20.");
+      throw new Error("Invalid config.maxProposalsPerRun: expected a non-negative integer (0 = unlimited).");
     }
     maxProposalsPerRun = raw.maxProposalsPerRun;
   }

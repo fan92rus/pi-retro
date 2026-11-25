@@ -67,7 +67,7 @@ export interface SkippedOutcome {
 }
 
 export interface RetroProgress {
-  phase: "collect" | "history" | "propose" | "judge" | "apply";
+  phase: "collect" | "history" | "issues" | "draft" | "judge" | "apply";
   label: string;
   step: number;
   totalSteps: number;
@@ -77,6 +77,12 @@ export interface RetroProgress {
   avgCallMs?: number;
   /** Timeout cap of the current LLM call. */
   timeoutMs?: number;
+  /** Issue preview lines — what the discussion is about (from issues onwards). */
+  preview?: string[];
+  /** One-line insight into the proposal currently being drafted/judged. */
+  focus?: string;
+  /** Most recent decision (adopted/rejected/skipped + short reason), kept visible afterwards. */
+  outcome?: string;
 }
 
 export interface RetroRunOptions {
@@ -85,16 +91,57 @@ export interface RetroRunOptions {
   nowIso?: string;
   authResolver?: PiAuthResolver;
   onProgress?: (progress: RetroProgress) => void;
+  /** Live, readable record of the proposer/judge discussion (for the transcript). */
+  onDiscussion?: (event: RetroDiscussionEvent) => void;
   signal?: AbortSignal;
 }
 
+/**
+ * The proposer's proposals and the judge's per-proposal decisions, emitted as
+ * they happen so the host can render them like normal pi tool calls/results.
+ */
+export type RetroDiscussionEvent =
+  | {
+      type: "start";
+      dryRun: boolean;
+      resumed: boolean;
+      proposerModel: string;
+      judgeModel: string;
+      sessionsScanned: number;
+      maxProposals: number;
+    }
+  | {
+      type: "issues";
+      issues: RetroIssue[];
+      raw?: string;
+      durationMs?: number;
+      retries?: number;
+    }
+  | {
+      type: "draft";
+      issue: RetroIssue;
+      proposal: Proposal;
+      raw?: string;
+      durationMs?: number;
+      retries?: number;
+    }
+  | {
+      type: "verdict";
+      proposal: Proposal;
+      verdict: JudgeVerdict;
+      raw?: string;
+      durationMs?: number;
+      tokenRoiBrief?: string;
+    }
+  | { type: "skipped"; proposal: Proposal; reason: string };
+
 /** Persisted mid-run state so an aborted /retro can be resumed with /retro. */
 export interface RetroCheckpoint {
-  version: 1;
+  version: 2;
   nowIso: string;
   sessionsScanned: number;
   totalProposals: number;
-  pending: Proposal[];
+  pending: RetroIssue[];
   adopted: AdoptedOutcome[];
   rejected: RejectedOutcome[];
   skipped: SkippedOutcome[];
@@ -112,7 +159,7 @@ export function loadCheckpoint(stateFile: string): RetroCheckpoint | null {
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as RetroCheckpoint;
-    if (parsed && parsed.version === 1 && Array.isArray(parsed.pending)) {
+    if (parsed && parsed.version === 2 && Array.isArray(parsed.pending)) {
       return parsed;
     }
     return null;
@@ -208,6 +255,42 @@ export function estimateTokens(text: string | null | undefined): number {
     return 0;
   }
   return Math.ceil(text.length / 4);
+}
+
+/** Collapse whitespace and cut at a word boundary so insights stay short and readable. */
+function truncateText(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxChars) {
+    return clean;
+  }
+  const cut = clean.slice(0, maxChars);
+  const lastSpace = cut.lastIndexOf(" ");
+  const end = lastSpace > maxChars * 0.6 ? lastSpace : maxChars;
+  return `${cut.slice(0, end).trimEnd()}…`;
+}
+
+/**
+ * Judge reasons can be verbose and often bury the decisive factor at the end
+ * ("...strong evidence, BUT ..."). Keep head and tail so the conclusion survives.
+ */
+function truncateReason(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxChars) {
+    return clean;
+  }
+  const headLen = Math.floor(maxChars * 0.5);
+  const tailLen = maxChars - headLen;
+  const head = clean.slice(0, headLen).replace(/\s+\S*$/, "");
+  const tail = clean.slice(clean.length - tailLen).replace(/^\S*\s+/, "");
+  return `${head} […] ${tail}`;
+}
+
+function issuePreviewLines(issues: RetroIssue[]): string[] {
+  const lines = issues.slice(0, 6).map((i) => `[${i.id}] ${i.title}`);
+  if (issues.length > 6) {
+    lines.push(`…and ${issues.length - 6} more`);
+  }
+  return lines;
 }
 
 export interface HistoricalSavingsEstimate {
@@ -331,55 +414,104 @@ function formatTokenRoiBrief(params: {
   return lines.join("\n");
 }
 
+function proposalFromObject(obj: Record<string, unknown>): Proposal {
+  if (typeof obj.id !== "string" || obj.id.trim().length === 0) {
+    throw new Error("Proposal missing non-empty string field 'id'.");
+  }
+  if (typeof obj.action !== "string" || !VALID_ACTIONS.has(obj.action as ProposalAction)) {
+    throw new Error(`Proposal '${obj.id}' has invalid action: ${String(obj.action)}`);
+  }
+  if (typeof obj.path !== "string" || obj.path.trim().length === 0) {
+    throw new Error(`Proposal '${obj.id}' missing non-empty string field 'path'.`);
+  }
+  if (typeof obj.title !== "string" || obj.title.trim().length === 0) {
+    throw new Error(`Proposal '${obj.id}' missing non-empty string field 'title'.`);
+  }
+  if (typeof obj.rationale !== "string" || obj.rationale.trim().length === 0) {
+    throw new Error(`Proposal '${obj.id}' missing non-empty string field 'rationale'.`);
+  }
+  if (!Array.isArray(obj.evidence) || !obj.evidence.every((e) => typeof e === "string")) {
+    throw new Error(`Proposal '${obj.id}' field 'evidence' must be a string array.`);
+  }
+  const historyCheck =
+    typeof obj.historyCheck === "string" ? obj.historyCheck.trim() : "";
+  if (obj.content !== null && typeof obj.content !== "string") {
+    throw new Error(`Proposal '${obj.id}' field 'content' must be a string or null.`);
+  }
+  return {
+    id: obj.id.trim(),
+    action: obj.action as ProposalAction,
+    path: obj.path.trim(),
+    title: obj.title.trim(),
+    rationale: obj.rationale.trim(),
+    evidence: obj.evidence.map((e) => (e as string).trim()).filter(Boolean),
+    historyCheck,
+    content: obj.content,
+  };
+}
+
 export function parseProposals(rawText: string, maxProposals: number): Proposal[] {
   const parsed = extractJson(rawText);
   if (!Array.isArray(parsed)) {
     throw new Error("Proposer output must be a JSON array.");
   }
-
-  const proposals: Proposal[] = [];
-  for (const item of parsed.slice(0, maxProposals)) {
+  const items = maxProposals > 0 ? parsed.slice(0, maxProposals) : parsed;
+  return items.map((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       throw new Error("Each proposal must be a JSON object.");
     }
+    return proposalFromObject(item as Record<string, unknown>);
+  });
+}
+
+/** Parse a single drafted proposal object (phase 2 of the proposer). */
+export function parseSingleProposal(rawText: string): Proposal {
+  const parsed = extractJson(rawText);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Draft output must be a single JSON object.");
+  }
+  return proposalFromObject(parsed as Record<string, unknown>);
+}
+
+/** A generalizable problem found in the sessions (phase 1) — not a solution yet. */
+export interface RetroIssue {
+  id: string;
+  title: string;
+  description: string;
+  evidence: string[];
+}
+
+/** Parse the issue list: which generalizable problems the sessions reveal. */
+export function parseIssues(rawText: string, maxIssues: number): RetroIssue[] {
+  const parsed = extractJson(rawText);
+  if (!Array.isArray(parsed)) {
+    throw new Error("Issue output must be a JSON array.");
+  }
+  const items = maxIssues > 0 ? parsed.slice(0, maxIssues) : parsed;
+  return items.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("Each issue must be a JSON object.");
+    }
     const obj = item as Record<string, unknown>;
     if (typeof obj.id !== "string" || obj.id.trim().length === 0) {
-      throw new Error("Proposal missing non-empty string field 'id'.");
-    }
-    if (typeof obj.action !== "string" || !VALID_ACTIONS.has(obj.action as ProposalAction)) {
-      throw new Error(`Proposal '${obj.id}' has invalid action: ${String(obj.action)}`);
-    }
-    if (typeof obj.path !== "string" || obj.path.trim().length === 0) {
-      throw new Error(`Proposal '${obj.id}' missing non-empty string field 'path'.`);
+      throw new Error("Issue missing non-empty string field 'id'.");
     }
     if (typeof obj.title !== "string" || obj.title.trim().length === 0) {
-      throw new Error(`Proposal '${obj.id}' missing non-empty string field 'title'.`);
+      throw new Error(`Issue '${obj.id}' missing non-empty string field 'title'.`);
     }
-    if (typeof obj.rationale !== "string" || obj.rationale.trim().length === 0) {
-      throw new Error(`Proposal '${obj.id}' missing non-empty string field 'rationale'.`);
+    if (typeof obj.description !== "string" || obj.description.trim().length === 0) {
+      throw new Error(`Issue '${obj.id}' missing non-empty string field 'description'.`);
     }
     if (!Array.isArray(obj.evidence) || !obj.evidence.every((e) => typeof e === "string")) {
-      throw new Error(`Proposal '${obj.id}' field 'evidence' must be a string array.`);
+      throw new Error(`Issue '${obj.id}' field 'evidence' must be a string array.`);
     }
-    const historyCheck =
-      typeof obj.historyCheck === "string" ? obj.historyCheck.trim() : "";
-    if (obj.content !== null && typeof obj.content !== "string") {
-      throw new Error(`Proposal '${obj.id}' field 'content' must be a string or null.`);
-    }
-
-    proposals.push({
+    return {
       id: obj.id.trim(),
-      action: obj.action as ProposalAction,
-      path: obj.path.trim(),
       title: obj.title.trim(),
-      rationale: obj.rationale.trim(),
-      evidence: obj.evidence.map((e) => e.trim()).filter(Boolean),
-      historyCheck,
-      content: obj.content,
-    });
-  }
-
-  return proposals;
+      description: obj.description.trim(),
+      evidence: obj.evidence.map((e) => (e as string).trim()).filter(Boolean),
+    };
+  });
 }
 
 export function parseJudgeVerdict(rawText: string): JudgeVerdict {
@@ -407,42 +539,13 @@ export function parseJudgeVerdict(rawText: string): JudgeVerdict {
   };
 }
 
-function buildProposerPrompt(params: {
+function harnessContextUser(params: {
   harnessTreeText: string;
   gitHistory: string;
   decisions: string;
   sessionDigestsText: string;
-  maxProposals: number;
-  agentsMdTokens: number;
-  maxAgentsMdTokens: number;
-}): { system: string; user: string } {
-  const system = [
-    "You are the Proposer in pi-retro, an offline self-improvement loop for an AI coding agent harness.",
-    "Your job is to propose 0 to N small, targeted, high-leverage improvements to files inside the harness repository (AGENTS.md, skills/*, prompts/*, or helper scripts inside the harness).",
-    "",
-    "STRICT RULES:",
-    `1. Propose between 0 and ${params.maxProposals} changes. Returning [] (0 changes) is explicitly encouraged when sessions show no generalizable friction.`,
-    "2. Allowed actions: \"add\", \"update\", \"expand\", or \"shrink\" (pruning bloat or redundant rules is encouraged).",
-    "3. Every proposal MUST cite concrete session evidence (session ID + quote/pattern) and explain why it is a general rule rather than a one-off fix.",
-    "4. ANTI-OSCILLATION RULE: Inspect the COMPLETE git history and DECISIONS.md below. NEVER re-introduce a reverted commit or a previously rejected idea unless new session evidence directly addresses the original failure reason.",
-    "5. SCOPE SAFETY: Only target relative paths inside the harness repo (never .., absolute paths, .git, or extension source code). Never delete DECISIONS.md.",
-    `6. TOKEN ECONOMY: AGENTS.md is loaded on EVERY turn (current: ~${params.agentsMdTokens} / ${params.maxAgentsMdTokens} est. tokens budget). Keep AGENTS.md ultra-terse (1-line rules). Move specialized or longer workflows into on-demand skills/* or prompts/* instead of bloating AGENTS.md. Never exceed the AGENTS.md token budget without pruning.`,
-    "7. Return ONLY a strict JSON array matching this schema (no markdown commentary outside JSON):",
-    "[",
-    "  {",
-    '    "id": "short-kebab-id",',
-    '    "action": "add" | "update" | "expand" | "shrink",',
-    '    "path": "AGENTS.md",',
-    '    "title": "Concise imperative title",',
-    '    "rationale": "Why this general improvement helps",',
-    '    "evidence": ["session <id>: <concrete friction observation>"],',
-    '    "historyCheck": "Explicit check against git history and DECISIONS.md",',
-    '    "content": "<full new file content, or null to delete file>"',
-    "  }",
-    "]",
-  ].join("\n");
-
-  const user = [
+}): string {
+  return [
     "=== CURRENT HARNESS TREE ===",
     params.harnessTreeText,
     "",
@@ -455,7 +558,91 @@ function buildProposerPrompt(params: {
     "=== RECENT SCRUBBED SESSION FRICTION DIGESTS ===",
     params.sessionDigestsText,
   ].join("\n");
+}
 
+function tokenEconomyRule(agentsMdTokens: number, maxAgentsMdTokens: number): string {
+  return `TOKEN ECONOMY: AGENTS.md is loaded on EVERY turn (current: ~${agentsMdTokens} / ${maxAgentsMdTokens} est. tokens budget). Keep AGENTS.md ultra-terse (1-line rules). Move specialized or longer workflows into on-demand skills/* or prompts/* instead of bloating AGENTS.md. Never exceed the AGENTS.md token budget without pruning.`;
+}
+
+/** Phase 1: collect the list of generalizable ISSUES (problems), not solutions. */
+function buildIssuePrompt(params: {
+  harnessTreeText: string;
+  gitHistory: string;
+  decisions: string;
+  sessionDigestsText: string;
+  maxIssues: number;
+}): { system: string; user: string } {
+  const system = [
+    "You are the Issue Spotter in pi-retro, an offline self-improvement loop for an AI coding agent harness.",
+    "Read the session friction digests and collect a list of distinct, generalizable ISSUES (problems) — recurring patterns that hurt the agent across projects. You do NOT propose solutions yet; a later phase drafts proposals for each issue.",
+    "",
+    "STRICT RULES:",
+    params.maxIssues > 0
+      ? `1. Collect between 0 and ${params.maxIssues} issues. Returning [] (0 issues) is explicitly encouraged when sessions show no generalizable friction.`
+      : "1. Collect as many distinct issues as the session evidence supports — one per generalizable friction pattern. Returning [] (0 issues) is explicitly encouraged when sessions show no generalizable friction. Do not pad with one-off or duplicate problems.",
+    "2. An issue must be a GENERAL recurring problem (cross-project), not a one-off task mistake. Merge duplicates.",
+    "3. Every issue MUST cite concrete session evidence (session ID + quote/pattern).",
+    "4. ANTI-OSCILLATION: Inspect the COMPLETE git history and DECISIONS.md. Do not re-report an issue whose fix was already adopted, nor a previously rejected idea, unless new evidence shows it still recurs.",
+    "5. Describe the problem only — do NOT prescribe a file, action, or solution (that is the proposal phase).",
+    "6. Return ONLY a strict JSON array of issues (no markdown commentary outside JSON):",
+    "[",
+    "  {",
+    '    "id": "short-kebab-id",',
+    '    "title": "Concise problem statement",',
+    '    "description": "What goes wrong, why it is general, and its impact",',
+    '    "evidence": ["session <id>: <concrete friction observation>"]',
+    "  }",
+    "]",
+  ].join("\n");
+  return { system, user: harnessContextUser(params) };
+}
+
+/** Phase 2: draft one complete proposal (solution) addressing a single issue. */
+function buildDraftPrompt(params: {
+  issue: RetroIssue;
+  issues: RetroIssue[];
+  harnessTreeText: string;
+  gitHistory: string;
+  decisions: string;
+  sessionDigestsText: string;
+  agentsMdTokens: number;
+  maxAgentsMdTokens: number;
+}): { system: string; user: string } {
+  const system = [
+    "You are the Proposer in pi-retro. Draft ONE complete, high-leverage proposal (solution) that addresses the issue below.",
+    "",
+    "STRICT RULES:",
+    "1. Address exactly this issue with the single best small, targeted change to a harness file (AGENTS.md, skills/*, prompts/*, or a helper script). Choose the action and path yourself.",
+    "2. Allowed actions: \"add\", \"update\", \"expand\", or \"shrink\" (pruning bloat is encouraged).",
+    "3. Cite concrete session evidence (session ID + quote/pattern) and explain why the fix is a general rule rather than a one-off patch.",
+    "4. ANTI-OSCILLATION RULE: Check the COMPLETE git history and DECISIONS.md. NEVER re-introduce a reverted commit or previously rejected idea unless new session evidence directly addresses the original failure reason.",
+    "5. SCOPE SAFETY: Only target relative paths inside the harness repo (never .., absolute paths, .git, or extension source code). Never delete DECISIONS.md.",
+    `6. ${tokenEconomyRule(params.agentsMdTokens, params.maxAgentsMdTokens)}`,
+    "7. Return ONLY a strict JSON object matching this schema (no markdown commentary outside JSON):",
+    "{",
+    '  "id": "short-kebab-id",',
+    '  "action": "add" | "update" | "expand" | "shrink",',
+    '  "path": "skills/example.md",',
+    '  "title": "Concise imperative title",',
+    '  "rationale": "Why this general improvement helps and how it addresses the issue",',
+    '  "evidence": ["session <id>: <concrete friction observation>"],',
+    '  "historyCheck": "Explicit check against git history and DECISIONS.md",',
+    '  "content": "<full new file content, or null to delete file>"',
+    "}",
+  ].join("\n");
+  const user = [
+    "=== ISSUE TO ADDRESS ===",
+    JSON.stringify(params.issue, null, 2),
+    "",
+    "=== ALL ISSUES (context only — address just the issue above) ===",
+    JSON.stringify(
+      params.issues.map((i) => ({ id: i.id, title: i.title })),
+      null,
+      2,
+    ),
+    "",
+    harnessContextUser(params),
+  ].join("\n");
   return { system, user };
 }
 
@@ -477,7 +664,7 @@ function buildJudgePrompt(params: {
     "5. Token economy & ROI: pi stays lean (~8-10k tokens per call). AGENTS.md is always-on every turn, whereas skills/* and prompts/* are on-demand. Weigh the per-turn token cost against generous expected future savings (a single avoided user correction or tool-error retry saves ~8-10k tokens!) and the bounded past-history check below. Reject verbose prose or low-ROI AGENTS.md additions; favor terse 1-line rules, shrink/pruning edits, or moving specialized workflows to skills/*.",
     "",
     "When in doubt, REJECT. Return ONLY a strict JSON object:",
-    '{ "verdict": "adopt" | "reject", "reason": "concise justification", "oscillationRisk": "none" | "low" | "high" }',
+    '{ "verdict": "adopt" | "reject", "reason": "max 2 sentences; lead with the decisive factor", "oscillationRisk": "none" | "low" | "high" }',
   ].join("\n");
 
   const user = [
@@ -513,19 +700,38 @@ export function formatRetroSummary(result: Omit<RetroRunResult, "summary">): str
     `${header}: scanned ${result.sessionsScanned} session(s), ${result.proposalsReceived} proposal(s) — adopted: ${result.adopted.length}, rejected: ${result.rejected.length}, skipped: ${result.skipped.length}`,
   ];
 
+  let conclusion: string;
+  if (result.proposalsReceived === 0) {
+    conclusion = "Conclusion: no generalizable friction found — harness unchanged.";
+  } else if (result.adopted.length > 0) {
+    conclusion = result.dryRun
+      ? `Conclusion: ${result.adopted.length} change(s) would be adopted (dry-run — nothing committed).`
+      : `Conclusion: ${result.adopted.length} change(s) adopted and committed to the harness.`;
+  } else {
+    conclusion = "Conclusion: no changes adopted — harness unchanged.";
+  }
+  if (result.rejected.length > 0 && !result.dryRun) {
+    conclusion += ` ${result.rejected.length} rejection(s) logged in DECISIONS.md.`;
+  }
+  lines.push(conclusion);
+
   for (const item of result.adopted) {
     const shaSuffix = item.sha ? ` (${item.sha})` : " (dry-run)";
     lines.push(`  + [${item.action}] ${item.title} [${item.path}]${shaSuffix}`);
+    lines.push(`    judge: ${truncateReason(item.reason, 240)}`);
   }
 
-  if (result.dryRun) {
-    for (const item of result.rejected) {
-      lines.push(`  - [reject/${item.oscillationRisk}] ${item.title} [${item.path}]: ${item.reason}`);
-    }
+  for (const item of result.rejected) {
+    lines.push(`  - [reject/${item.oscillationRisk}] ${item.title} [${item.path}]`);
+    lines.push(`    judge: ${truncateReason(item.reason, 240)}`);
   }
 
   for (const item of result.skipped) {
-    lines.push(`  ! [skipped] ${item.title} [${item.path}]: ${item.reason}`);
+    lines.push(`  ! [skipped] ${item.title} [${item.path}]: ${truncateReason(item.reason, 240)}`);
+  }
+
+  if (!result.dryRun && result.adopted.length + result.rejected.length > 0) {
+    lines.push("Full reasons: git log and DECISIONS.md in the harness repo (/retro status).");
   }
 
   return lines.join("\n");
@@ -557,13 +763,17 @@ export async function runRetro(
   }
 
   const checkpoint = dryRun ? null : loadCheckpoint(config.stateFile);
-  const maxSteps = 2 + (checkpoint ? checkpoint.totalProposals : config.maxProposalsPerRun);
+  // Calls = 1 issue-spotter + (draft + judge) per issue. With 0 = unlimited the
+  // issue count is unknown until the spotter returns, so estimate only that call.
+  const cap = config.maxProposalsPerRun;
+  const initialCallEstimate = 1 + (cap > 0 ? 2 * cap : 0);
+  const preIssuesRemaining = checkpoint ? 2 * checkpoint.pending.length : initialCallEstimate;
   emit({
     phase: "collect",
     label: checkpoint ? "collecting sessions (resume)" : "collecting sessions",
     step: 0,
-    totalSteps: maxSteps,
-    remainingCalls: checkpoint ? checkpoint.pending.length : 1 + config.maxProposalsPerRun,
+    totalSteps: 2,
+    remainingCalls: preIssuesRemaining,
   });
 
   const state = loadState(config.stateFile);
@@ -586,12 +796,22 @@ export async function runRetro(
     return { ...base, summary: formatRetroSummary(base) };
   }
 
+  options.onDiscussion?.({
+    type: "start",
+    dryRun,
+    resumed: Boolean(checkpoint),
+    proposerModel: config.proposer.model,
+    judgeModel: config.judge.model,
+    sessionsScanned: checkpoint ? checkpoint.sessionsScanned : digests.length,
+    maxProposals: config.maxProposalsPerRun,
+  });
+
   emit({
     phase: "history",
     label: "loading harness history",
     step: 0,
-    totalSteps: maxSteps,
-    remainingCalls: checkpoint ? checkpoint.pending.length : 1 + config.maxProposalsPerRun,
+    totalSteps: 2,
+    remainingCalls: preIssuesRemaining,
   });
   const history = loadHarnessHistory(config.harnessRepo, config.maxHistoryChars);
   const sessionDigestsText = formatSessionDigests(digests);
@@ -601,98 +821,124 @@ export async function runRetro(
     config.maxExcerptChars,
   );
 
+  /** One LLM call + strict-JSON parse, with a single repair retry on bad JSON. */
+  const callJson = async <T>(
+    model: RetroConfig["proposer"],
+    prompt: LlmPrompt,
+    parse: (raw: string) => T,
+    meta: {
+      phase: RetroProgress["phase"];
+      label: string;
+      retryLabel: string;
+      step: number;
+      totalSteps: number;
+      remainingCalls: number;
+      timeoutMs?: number;
+      preview?: string[];
+      focus?: string;
+      outcome?: string;
+    },
+  ): Promise<{ value: T; raw: string; durationMs: number; retries: number }> => {
+    const base = {
+      phase: meta.phase,
+      step: meta.step,
+      totalSteps: meta.totalSteps,
+      remainingCalls: meta.remainingCalls,
+      timeoutMs: meta.timeoutMs,
+      preview: meta.preview,
+      focus: meta.focus,
+      outcome: meta.outcome,
+    };
+    emit({ ...base, label: meta.label });
+    const start = Date.now();
+    const raw = await llm.complete(model, prompt, signal);
+    callDurations.push(Date.now() - start);
+    try {
+      return { value: parse(raw), raw, durationMs: Date.now() - start, retries: 0 };
+    } catch (err) {
+      throwIfAborted();
+      emit({ ...base, label: meta.retryLabel });
+      const repairPrompt: LlmPrompt = {
+        system: prompt.system,
+        user: [
+          `Your previous reply was not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+          "Return the corrected reply as ONLY strict JSON per the schema. Escape every double quote and newline inside string values (use \\\" and \\n). No markdown fences, no commentary.",
+          "",
+          "Previous reply:",
+          raw,
+        ].join("\n"),
+      };
+      const retryStart = Date.now();
+      const repaired = await llm.complete(model, repairPrompt, signal);
+      callDurations.push(Date.now() - retryStart);
+      return { value: parse(repaired), raw: repaired, durationMs: Date.now() - start, retries: 1 };
+    }
+  };
+
   let nowIso: string;
-  let proposals: Proposal[];
+  let issues: RetroIssue[];
   let totalProposals: number;
   let sessionsScanned: number;
   let adopted: AdoptedOutcome[];
   let rejected: RejectedOutcome[];
   let skipped: SkippedOutcome[];
   let completedBefore: number;
+  let issueMeta: { raw: string; durationMs: number; retries: number } | undefined;
 
   if (checkpoint) {
     nowIso = checkpoint.nowIso;
-    proposals = checkpoint.pending;
+    issues = checkpoint.pending;
     totalProposals = checkpoint.totalProposals;
     sessionsScanned = checkpoint.sessionsScanned;
     adopted = checkpoint.adopted;
     rejected = checkpoint.rejected;
     skipped = checkpoint.skipped;
-    completedBefore = totalProposals - proposals.length;
-    emit({
-      phase: "propose",
-      label: `resuming — ${proposals.length} proposal(s) pending`,
-      step: 1 + completedBefore,
-      totalSteps: maxSteps,
-      remainingCalls: proposals.length,
-    });
+    completedBefore = totalProposals - issues.length;
   } else {
     throwIfAborted();
     const initialTree = readHarnessTree(config.harnessRepo);
-    const proposerPrompt = buildProposerPrompt({
+    const issuePrompt = buildIssuePrompt({
       harnessTreeText: formatHarnessTree(initialTree),
       gitHistory: history.gitHistory,
       decisions: history.decisions,
       sessionDigestsText,
-      maxProposals: config.maxProposalsPerRun,
-      agentsMdTokens: getFileTokens(initialTree, "AGENTS.md"),
-      maxAgentsMdTokens: config.maxAgentsMdTokens,
+      maxIssues: cap,
     });
-
-    emit({
-      phase: "propose",
-      label: "proposer thinking",
-      step: 1,
-      totalSteps: maxSteps,
-      remainingCalls: 1 + config.maxProposalsPerRun,
-      timeoutMs: config.proposer.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
-    });
-    const proposerStart = Date.now();
-    const rawProposals = await llm.complete(config.proposer, proposerPrompt, signal);
-    callDurations.push(Date.now() - proposerStart);
-    try {
-      proposals = parseProposals(rawProposals, config.maxProposalsPerRun);
-    } catch (err) {
-      // One repair retry: feed the malformed reply back and demand strict JSON.
-      throwIfAborted();
-      emit({
-        phase: "propose",
-        label: "proposer retry (invalid JSON)",
+    const issueResult = await callJson(
+      config.proposer,
+      issuePrompt,
+      (raw) => parseIssues(raw, cap),
+      {
+        phase: "issues",
+        label: `spotting issues across ${digests.length} session(s)`,
+        retryLabel: "issue spotter retry (invalid JSON)",
         step: 1,
-        totalSteps: maxSteps,
-        remainingCalls: 1 + config.maxProposalsPerRun,
+        totalSteps: 2,
+        remainingCalls: initialCallEstimate,
         timeoutMs: config.proposer.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
-      });
-      const repairPrompt: LlmPrompt = {
-        system: proposerPrompt.system,
-        user: [
-          `Your previous reply was not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
-          "Return the corrected reply as ONLY a strict JSON array per the schema. Escape every double quote and newline inside string values (use \\\" and \\n). No markdown fences, no commentary.",
-          "",
-          "Previous reply:",
-          rawProposals,
-        ].join("\n"),
-      };
-      const retryStart = Date.now();
-      const repairedRaw = await llm.complete(config.proposer, repairPrompt, signal);
-      callDurations.push(Date.now() - retryStart);
-      proposals = parseProposals(repairedRaw, config.maxProposalsPerRun);
-    }
+      },
+    );
+    issues = issueResult.value;
+    issueMeta = {
+      raw: issueResult.raw,
+      durationMs: issueResult.durationMs,
+      retries: issueResult.retries,
+    };
 
     nowIso = options.nowIso ?? new Date().toISOString();
-    totalProposals = proposals.length;
+    totalProposals = issues.length;
     sessionsScanned = digests.length;
     adopted = [];
     rejected = [];
     skipped = [];
     completedBefore = 0;
-    if (!dryRun && proposals.length > 0) {
+    if (!dryRun && issues.length > 0) {
       saveCheckpoint(config.stateFile, {
-        version: 1,
+        version: 2,
         nowIso,
         sessionsScanned,
         totalProposals,
-        pending: proposals,
+        pending: issues,
         adopted,
         rejected,
         skipped,
@@ -700,14 +946,55 @@ export async function runRetro(
     }
   }
 
+  const preview = issuePreviewLines(issues);
+  let lastOutcome: string | undefined;
+  const totalSteps = 2 + 2 * totalProposals;
+
+  if (issues.length > 0) {
+    emit({
+      phase: "issues",
+      label: checkpoint
+        ? `resuming — ${issues.length} issue(s) pending`
+        : `found ${issues.length} issue(s) — drafting proposals`,
+      step: 1,
+      totalSteps,
+      remainingCalls: 2 * issues.length,
+      preview,
+    });
+    options.onDiscussion?.({ type: "issues", issues, ...issueMeta });
+  }
+
+  /** Announce a decision live and keep it visible as the "last decision" line. */
+  const emitDecision = (
+    index: number,
+    kind: "adopted" | "rejected" | "skipped",
+    proposal: Proposal,
+    reason: string,
+  ) => {
+    const title = proposal.title;
+    lastOutcome = `${kind}: ${truncateText(title, 60)} — ${truncateText(reason, 140)}`;
+    emit({
+      phase: "apply",
+      label: `${kind} ${completedBefore + index + 1}/${totalProposals}: ${truncateText(title, 60)}`,
+      step: 3 + 2 * index,
+      totalSteps,
+      remainingCalls: 2 * (issues.length - index - 1),
+      preview,
+      outcome: lastOutcome,
+    });
+    if (kind === "skipped") {
+      options.onDiscussion?.({ type: "skipped", proposal, reason });
+    }
+  };
+
   const persistProgress = (nextIndex: number) => {
     if (!dryRun) {
       saveCheckpoint(config.stateFile, {
-        version: 1,
+        version: 2,
         nowIso,
         sessionsScanned,
         totalProposals,
-        pending: proposals.slice(nextIndex),
+        pending: issues.slice(nextIndex),
         adopted,
         rejected,
         skipped,
@@ -715,9 +1002,73 @@ export async function runRetro(
     }
   };
 
-  for (const [proposalIndex, proposal] of proposals.entries()) {
+  for (const [issueIndex, issue] of issues.entries()) {
     throwIfAborted();
-    // 1. Pre-check scope safety before calling Judge or touching disk (fail-closed)
+    const globalIndex = completedBefore + issueIndex;
+    const remaining = 2 * (issues.length - issueIndex);
+
+    // 1. Draft a proposal (solution) addressing this issue.
+    const draftTree = readHarnessTree(config.harnessRepo);
+    const draftHistory = dryRun
+      ? history
+      : loadHarnessHistory(config.harnessRepo, config.maxHistoryChars);
+    const draftPrompt = buildDraftPrompt({
+      issue,
+      issues,
+      harnessTreeText: formatHarnessTree(draftTree),
+      gitHistory: draftHistory.gitHistory,
+      decisions: draftHistory.decisions,
+      sessionDigestsText,
+      agentsMdTokens: getFileTokens(draftTree, "AGENTS.md"),
+      maxAgentsMdTokens: config.maxAgentsMdTokens,
+    });
+    let proposal: Proposal;
+    let draftResult: { raw: string; durationMs: number; retries: number };
+    try {
+      const r = await callJson(config.proposer, draftPrompt, parseSingleProposal, {
+        phase: "draft",
+        label: `drafting proposal ${globalIndex + 1}/${totalProposals}: ${truncateText(issue.title, 50)}`,
+        retryLabel: "proposer retry (invalid JSON)",
+        step: 2 + 2 * issueIndex,
+        totalSteps,
+        remainingCalls: remaining,
+        timeoutMs: config.proposer.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
+        preview,
+        focus: `issue: ${truncateText(issue.title, 80)}`,
+        outcome: lastOutcome,
+      });
+      proposal = r.value;
+      draftResult = r;
+    } catch (err) {
+      if (signal?.aborted) {
+        throw err;
+      }
+      const reason = `Draft failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`;
+      const stub: Proposal = {
+        id: issue.id,
+        action: "update",
+        path: "(draft failed)",
+        title: issue.title,
+        rationale: "",
+        evidence: [],
+        historyCheck: "",
+        content: null,
+      };
+      skipped.push({ id: issue.id, path: "(draft failed)", title: issue.title, reason });
+      emitDecision(issueIndex, "skipped", stub, reason);
+      persistProgress(issueIndex + 1);
+      continue;
+    }
+    options.onDiscussion?.({
+      type: "draft",
+      issue,
+      proposal,
+      raw: draftResult.raw,
+      durationMs: draftResult.durationMs,
+      retries: draftResult.retries,
+    });
+
+    // 2. Pre-check scope safety before calling Judge or touching disk (fail-closed)
     let normalizedPath: string;
     try {
       const resolved = resolveHarnessPath(config.harnessRepo, proposal.path);
@@ -726,13 +1077,15 @@ export async function runRetro(
         throw new Error("Cannot delete DECISIONS.md.");
       }
     } catch (err) {
+      const reason = `Unsafe path rejected: ${err instanceof Error ? err.message : String(err)}`;
       skipped.push({
         id: proposal.id,
         path: proposal.path,
         title: proposal.title,
-        reason: `Unsafe path rejected: ${err instanceof Error ? err.message : String(err)}`,
+        reason,
       });
-      persistProgress(proposalIndex + 1);
+      emitDecision(issueIndex, "skipped", proposal, reason);
+      persistProgress(issueIndex + 1);
       continue;
     }
 
@@ -752,13 +1105,15 @@ export async function runRetro(
       afterTokens > config.maxAgentsMdTokens &&
       afterTokens >= beforeTokens
     ) {
+      const reason = `Exceeds maxAgentsMdTokens budget (~${afterTokens} > ${config.maxAgentsMdTokens} est. tokens). Tighten wording, prune older rules, or move details to skills/.`;
       skipped.push({
         id: safeProposal.id,
         path: safeProposal.path,
         title: safeProposal.title,
-        reason: `Exceeds maxAgentsMdTokens budget (~${afterTokens} > ${config.maxAgentsMdTokens} est. tokens). Tighten wording, prune older rules, or move details to skills/.`,
+        reason,
       });
-      persistProgress(proposalIndex + 1);
+      emitDecision(issueIndex, "skipped", safeProposal, reason);
+      persistProgress(issueIndex + 1);
       continue;
     }
 
@@ -771,8 +1126,10 @@ export async function runRetro(
       historical,
     });
 
-    // 2. Ask independent Judge model (fail-closed on any network/parse error)
+    // 3. Ask independent Judge model (fail-closed on any network/parse error)
     let verdict: JudgeVerdict;
+    let judgeRaw = "";
+    let judgeDurationMs = 0;
     try {
       const judgePrompt = buildJudgePrompt({
         proposal: safeProposal,
@@ -782,31 +1139,51 @@ export async function runRetro(
         decisions: currentHistory.decisions,
         sessionDigestsText,
       });
-      emit({
+      const judgeResult = await callJson(config.judge, judgePrompt, parseJudgeVerdict, {
         phase: "judge",
-        label: `judging ${completedBefore + proposalIndex + 1}/${totalProposals}`,
-        step: 2 + completedBefore + proposalIndex,
-        totalSteps: 2 + totalProposals,
-        remainingCalls: proposals.length - proposalIndex,
+        label: `judging proposal ${globalIndex + 1}/${totalProposals}`,
+        retryLabel: "judge retry (invalid JSON)",
+        step: 3 + 2 * issueIndex,
+        totalSteps,
+        remainingCalls: remaining - 1,
         timeoutMs: config.judge.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
+        preview,
+        focus: `[${safeProposal.action}] ${safeProposal.title} (${safeProposal.path}) — ${truncateText(safeProposal.rationale, 120)}`,
+        outcome: lastOutcome,
       });
-      const judgeStart = Date.now();
-      const rawVerdict = await llm.complete(config.judge, judgePrompt, signal);
-      callDurations.push(Date.now() - judgeStart);
-      verdict = parseJudgeVerdict(rawVerdict);
+      verdict = judgeResult.value;
+      judgeRaw = judgeResult.raw;
+      judgeDurationMs = judgeResult.durationMs;
     } catch (err) {
       if (signal?.aborted) {
         throw err;
       }
+      const reason = `Judge failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`;
       skipped.push({
         id: safeProposal.id,
         path: safeProposal.path,
         title: safeProposal.title,
-        reason: `Judge failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+        reason,
       });
-      persistProgress(proposalIndex + 1);
+      emitDecision(issueIndex, "skipped", safeProposal, reason);
+      persistProgress(issueIndex + 1);
       continue;
     }
+
+    emitDecision(
+      issueIndex,
+      verdict.verdict === "adopt" ? "adopted" : "rejected",
+      safeProposal,
+      verdict.reason,
+    );
+    options.onDiscussion?.({
+      type: "verdict",
+      proposal: safeProposal,
+      verdict,
+      raw: judgeRaw,
+      durationMs: judgeDurationMs,
+      tokenRoiBrief,
+    });
 
     // 3. Apply or log rejection
     if (verdict.verdict === "adopt") {
@@ -842,20 +1219,24 @@ export async function runRetro(
               reason: verdict.reason,
             });
           } else {
+            const reason = "No effective file diff to commit.";
             skipped.push({
               id: safeProposal.id,
               path: safeProposal.path,
               title: safeProposal.title,
-              reason: "No effective file diff to commit.",
+              reason,
             });
+            emitDecision(issueIndex, "skipped", safeProposal, reason);
           }
         } catch (err) {
+          const reason = `Apply/commit failed: ${err instanceof Error ? err.message : String(err)}`;
           skipped.push({
             id: safeProposal.id,
             path: safeProposal.path,
             title: safeProposal.title,
-            reason: `Apply/commit failed: ${err instanceof Error ? err.message : String(err)}`,
+            reason,
           });
+          emitDecision(issueIndex, "skipped", safeProposal, reason);
         }
       }
     } else {
@@ -884,15 +1265,17 @@ export async function runRetro(
         decisionSha,
       });
     }
-    persistProgress(proposalIndex + 1);
+    persistProgress(issueIndex + 1);
   }
 
   emit({
     phase: "apply",
     label: dryRun ? "summarizing dry-run" : "saving state",
-    step: 2 + totalProposals,
-    totalSteps: 2 + totalProposals,
+    step: 2 + 2 * totalProposals,
+    totalSteps: 2 + 2 * totalProposals,
     remainingCalls: 0,
+    preview,
+    outcome: lastOutcome,
   });
 
   if (!dryRun) {

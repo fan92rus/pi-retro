@@ -146,7 +146,7 @@ async function runInteractiveSetup(): Promise<void> {
       stateFile: "~/.pi/agent/pi-retro-state.json",
       proposer,
       judge,
-      maxProposalsPerRun: 3,
+      maxProposalsPerRun: 0,
       maxExcerptChars: 500,
     };
 
