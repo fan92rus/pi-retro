@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { loadState, saveState, validateConfig, type ModelConfig, type RetroConfig } from "../extension/config.ts";
+import { loadState, saveState, validateConfig, type RetroConfig } from "../extension/config.ts";
 import { getRecentCommits } from "../extension/git.ts";
 import piRetroExtension, {
   createPiAuthResolver,
@@ -19,8 +19,8 @@ import piRetroExtension, {
   type RetroDiscussionEntryData,
   type RetroRunEntryData,
 } from "../extension/index.ts";
-import { createFetchLlmClient, extractJson, type LlmClient, type LlmPrompt } from "../extension/llm.ts";
-import { estimateHistoricalSavings, formatRetroSummary, parseProposals, runRetro, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
+import { createFetchLlmClient, extractJson, type LlmClient, type LlmPrompt, type LlmStreamEvent } from "../extension/llm.ts";
+import { estimateHistoricalSavings, formatRetroSummary, parseIssues, parseJudgeVerdict, parseProposals, parseSingleProposal, runRetro, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
 import { ensureSymlink, modelConfigFromRegistry, setupHarnessRepo } from "../extension/setup.ts";
 
 function setupFixture(): {
@@ -598,7 +598,6 @@ const checkpointProposalList: TestProposal[] = [
     evidence: ["session sess-abc: friction two"], historyCheck: "none", content: "# Two\n",
   },
 ];
-const checkpointProposals = JSON.stringify(checkpointProposalList);
 const checkpointIssues = checkpointProposalList.map((p) => ({
   id: p.id, title: p.title, description: p.rationale, evidence: p.evidence,
 }));
@@ -773,19 +772,21 @@ test("formatRetroSummary states the conclusion and shows judge reasons for adopt
   assert.ok(dryRun.includes("would be adopted (dry-run — nothing committed)"));
 });
 
-test("/retro progress screen renders the discussion preview and judge focus live", async () => {
+test("/retro emits inline handover titles between thinking steps and keeps the cancel bar minimal", async () => {
   const fx = setupFixture();
   const originalFetch = globalThis.fetch;
   try {
     let component: { render(width: number): string[] } | undefined;
     const capturedDuringJudge: string[] = [];
     const notifications: string[] = [];
+    const entries: Array<{ type: string; data: unknown }> = [];
+    const appendEntry = (type: string, data: unknown) => entries.push({ type, data });
     const okResponse = (data: unknown) =>
       ({ ok: true, json: async () => data }) as Response;
     globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; messages?: Array<{ content?: string }> };
       if (body.model === "judge-model-b") {
-        // Capture the live screen while the judge is "thinking"
+        // Capture the live 1-line cancel bar while the judge is running
         capturedDuringJudge.push(component?.render(160).join("\n") ?? "");
         return okResponse({
           content: [{ type: "text", text: JSON.stringify({ verdict: "reject", reason: "One-off issue, not generalizable.", oscillationRisk: "none" }) }],
@@ -822,14 +823,34 @@ test("/retro progress screen renders the discussion preview and judge focus live
       async reload() {},
     };
 
-    await handleRetroCommand("dry-run", ctx, fx.configPath);
+    await handleRetroCommand("dry-run", ctx, fx.configPath, undefined, appendEntry);
     assert.equal(capturedDuringJudge.length, 2);
-    assert.ok(capturedDuringJudge[0]?.includes("Issues found — proposals being drafted:"));
-    assert.ok(capturedDuringJudge[0]?.includes("[p1] Rule one"));
-    assert.ok(capturedDuringJudge[0]?.includes("[p2] Rule two"));
-    assert.ok(capturedDuringJudge[0]?.includes("Judging now: [update] Rule one"));
-    assert.ok(capturedDuringJudge[1]?.includes("Judging now: [add] Rule two"));
-    assert.ok(capturedDuringJudge[1]?.includes("Last decision: rejected: Rule one"), "previous verdict stays visible");
+    assert.ok(capturedDuringJudge[0]?.includes("judging proposal 1/2"));
+    assert.ok(capturedDuringJudge[0]?.includes("Esc: stop & save"));
+    assert.ok(capturedDuringJudge[1]?.includes("judging proposal 2/2"));
+
+    // Inline handovers appear in order: start -> issues -> (draft-start -> draft -> judge-start -> verdict) x2
+    const disc = entries
+      .filter((e) => e.type === "pi-retro-discussion")
+      .map((e) => e.data as RetroDiscussionEntryData);
+    assert.deepEqual(
+      disc.map((d) => d.kind),
+      ["start", "issues", "draft-start", "draft", "judge-start", "verdict", "draft-start", "draft", "judge-start", "verdict"],
+    );
+    const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+    const draftTopicLines = renderRetroDiscussion(
+      { type: "custom", customType: "pi-retro-discussion", data: disc[2] },
+      { expanded: false },
+      theme,
+    )!.render(120).join("\n");
+    assert.ok(draftTopicLines.includes("Draft topic 1/2: Rule one"));
+    const judgeTopicLines = renderRetroDiscussion(
+      { type: "custom", customType: "pi-retro-discussion", data: disc[4] },
+      { expanded: false },
+      theme,
+    )!.render(120).join("\n");
+    assert.ok(judgeTopicLines.includes("Judge topic 1/2: [update] Rule one"));
+
     assert.ok(notifications.some((n) => n.includes("Conclusion: no changes adopted")));
     assert.ok(notifications.some((n) => n.includes("One-off issue, not generalizable.")));
   } finally {
@@ -898,18 +919,22 @@ test("/retro persists the run outcome as a durable transcript entry (completed, 
     assert.ok(runs1[0]?.timestamp);
     assert.ok(runs1[0]?.text.includes("Conclusion:"));
 
-    // Live discussion stream: start + issues + (draft + verdict) x2
+    // Live discussion stream: start + issues + (draft-start + draft + judge-start + verdict) x2
     const disc1 = discussionEntries();
-    assert.equal(disc1.length, 6);
+    assert.equal(disc1.length, 10);
     assert.equal(disc1[0]?.kind, "start");
     assert.equal(disc1[0]?.sessionsScanned, 1);
     assert.equal(disc1[1]?.kind, "issues");
     assert.equal(disc1[1]?.issues?.length, 2);
-    assert.equal(disc1[2]?.kind, "draft");
-    assert.equal(disc1[3]?.kind, "verdict");
-    assert.equal(disc1[3]?.verdict, "reject");
-    assert.equal(disc1[4]?.kind, "draft");
+    assert.equal(disc1[2]?.kind, "draft-start");
+    assert.equal(disc1[3]?.kind, "draft");
+    assert.equal(disc1[4]?.kind, "judge-start");
     assert.equal(disc1[5]?.kind, "verdict");
+    assert.equal(disc1[5]?.verdict, "reject");
+    assert.equal(disc1[6]?.kind, "draft-start");
+    assert.equal(disc1[7]?.kind, "draft");
+    assert.equal(disc1[8]?.kind, "judge-start");
+    assert.equal(disc1[9]?.kind, "verdict");
 
     // The registered renderers turn entries back into transcript lines
     const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
@@ -933,24 +958,24 @@ test("/retro persists the run outcome as a durable transcript entry (completed, 
     assert.ok(startLines.includes("proposer: proposer-model-a"));
     const issueEntry = { type: "custom" as const, customType: "pi-retro-discussion", data: disc1[1] };
     const issueCollapsed = renderRetroDiscussion(issueEntry, { expanded: false }, theme)!.render(120).join("\n");
-    assert.ok(issueCollapsed.includes("pi-retro found 2 issues"));
+    assert.ok(issueCollapsed.includes("Issues found (2)"));
     assert.ok(issueCollapsed.includes("[p1] Rule one"));
     assert.ok(issueCollapsed.includes("problem: R"));
     assert.ok(!issueCollapsed.includes("evidence:"), "issue evidence deferred to expand");
     const issueExpanded = renderRetroDiscussion(issueEntry, { expanded: true }, theme)!.render(120).join("\n");
     assert.ok(issueExpanded.includes("evidence: session sess-abc"));
-    const draftEntry = { type: "custom" as const, customType: "pi-retro-discussion", data: disc1[2] };
+    const draftEntry = { type: "custom" as const, customType: "pi-retro-discussion", data: disc1[3] };
     const draftLines = renderRetroDiscussion(draftEntry, { expanded: false }, theme)!.render(120).join("\n");
-    assert.ok(draftLines.includes("pi-retro drafted proposal"));
+    assert.ok(draftLines.includes("Draft 1/2"));
     assert.ok(draftLines.includes("[update] Rule one"));
     assert.ok(draftLines.includes("why: R"));
     assert.ok(draftLines.includes("addresses issue: Rule one"));
     const verdictLines = renderRetroDiscussion(
-      { type: "custom", customType: "pi-retro-discussion", data: disc1[3] },
+      { type: "custom", customType: "pi-retro-discussion", data: disc1[5] },
       { expanded: true },
       theme,
     )!.render(120).join("\n");
-    assert.ok(verdictLines.includes("rejected"));
+    assert.ok(verdictLines.includes("Judged 1/2 — rejected"));
     assert.ok(verdictLines.includes("Rule one"));
     assert.ok(verdictLines.includes("reason: one-off"));
 
@@ -1027,8 +1052,7 @@ test("/retro dry-run blocks input via custom UI and closes it when the run settl
     assert.ok(component, "custom blocking component was created");
     assert.ok(doneCalled, "component closed when run settled");
     const lines = component.render(120).join("\n");
-    assert.ok(lines.includes("pi-retro"));
-    assert.ok(lines.includes("Proposer: plan-x/m-a"));
+    assert.ok(lines.includes("retro"));
     assert.ok(lines.includes("Esc"));
     assert.ok(notifications.some((n) => n.includes("no new sessions")));
   } finally {
@@ -1466,6 +1490,398 @@ test("runRetro enforces maxAgentsMdTokens budget, allows shrinking, and passes b
     assert.equal(est.matchingFrictionTurns, 2);
     assert.equal(est.estimatedSavedTokens, 16_000);
   } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+function sseResponse(events: string[]): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const ev of events) {
+        controller.enqueue(encoder.encode(ev));
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+  });
+}
+
+test("createFetchLlmClient streams thinking and text tokens for OpenAI-compatible and Anthropic SSE", async () => {
+  const sentBodies: Array<Record<string, unknown>> = [];
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    sentBodies.push(body);
+
+    if (url.includes("/chat/completions") && body.model === "qwen-reasoning") {
+      return sseResponse([
+        'data: {"choices":[{"delta":{"reasoning_content":"Checking "}}]}\n\n',
+        'data: {"choices":[{"delta":{"reasoning_content":"sessions..."}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"[{\\"id\\":\\"x\\"}]"}}]}\n\n',
+        "data: [DONE]\n\n",
+      ]);
+    }
+    if (url.includes("/chat/completions") && body.model === "local-think-tags") {
+      // Split <think> and </think> across chunk boundaries
+      return sseResponse([
+        'data: {"choices":[{"delta":{"content":"<thi"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"nk>Step 1: inspect</th"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"ink>{\\"ok\\":true}"}}]}\n\n',
+        "data: [DONE]\n\n",
+      ]);
+    }
+    return sseResponse([
+      'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Evaluating ROI..."}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\\"verdict\\":\\"adopt\\"}"}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ]);
+  };
+
+  const client = createFetchLlmClient(fakeFetch);
+
+  // 1. OpenAI-compatible reasoning_content SSE
+  const openAiEvents: LlmStreamEvent[] = [];
+  const openAiText = await client.complete(
+    { provider: "openai-compatible", baseUrl: "http://localhost:1234/v1", model: "qwen-reasoning" },
+    { system: "s", user: "u" },
+    undefined,
+    (ev) => openAiEvents.push(ev),
+  );
+  assert.equal(sentBodies[0]?.stream, true);
+  assert.equal(openAiText, '[{"id":"x"}]');
+  assert.equal(
+    openAiEvents.filter((e) => e.kind === "thinking").map((e) => e.delta).join(""),
+    "Checking sessions...",
+  );
+  assert.equal(
+    openAiEvents.filter((e) => e.kind === "text").map((e) => e.delta).join(""),
+    '[{"id":"x"}]',
+  );
+
+  // 2. OpenAI-compatible inline <think>...</think> split across chunks
+  const tagEvents: LlmStreamEvent[] = [];
+  const tagText = await client.complete(
+    { provider: "openai-compatible", baseUrl: "http://localhost:1234/v1", model: "local-think-tags" },
+    { system: "s", user: "u" },
+    undefined,
+    (ev) => tagEvents.push(ev),
+  );
+  assert.equal(tagText, '{"ok":true}');
+  assert.equal(
+    tagEvents.filter((e) => e.kind === "thinking").map((e) => e.delta).join(""),
+    "Step 1: inspect",
+  );
+
+  // 3. Anthropic thinking_delta + text_delta SSE
+  const anthEvents: LlmStreamEvent[] = [];
+  const anthText = await client.complete(
+    { provider: "anthropic", baseUrl: "https://api.anthropic.com", model: "claude-sonnet" },
+    { system: "s", user: "u" },
+    undefined,
+    (ev) => anthEvents.push(ev),
+  );
+  assert.equal(sentBodies[2]?.stream, true);
+  assert.equal(anthText, '{"verdict":"adopt"}');
+  assert.equal(
+    anthEvents.filter((e) => e.kind === "thinking").map((e) => e.delta).join(""),
+    "Evaluating ROI...",
+  );
+});
+
+test("/retro streams thinking and output live in the TUI and persists thinking in transcript", async () => {
+  const fx = setupFixture();
+  const originalFetch = globalThis.fetch;
+  try {
+    let component: { render(width: number): string[]; handleInput(data: string): void } | undefined;
+    const snapshots: string[] = [];
+    const entries: Array<{ type: string; data: unknown }> = [];
+    const appendEntry = (type: string, data: unknown) => entries.push({ type, data });
+
+    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; messages?: Array<{ content?: string }> };
+      if (body.model === "judge-model-b") {
+        return sseResponse([
+          'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Judge checking evidence and token ROI."}}\n\n',
+          `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":${JSON.stringify(JSON.stringify({ verdict: "reject", reason: "Not recurring yet.", oscillationRisk: "none" }))}}}\n\n`,
+        ]);
+      }
+      const system = body.messages?.[0]?.content ?? "";
+      const user = body.messages?.[1]?.content ?? "";
+      if (system.includes("Issue Spotter")) {
+        return sseResponse([
+          'data: {"choices":[{"delta":{"reasoning_content":"Spotting recurring friction across sessions."}}]}\n\n',
+          `data: {"choices":[{"delta":{"content":${JSON.stringify(JSON.stringify([checkpointIssues[0]]))}}}]}\n\n`,
+          "data: [DONE]\n\n",
+        ]);
+      }
+      const p = checkpointProposalList.find((x) => x.id === firstJsonId(user)) ?? checkpointProposalList[0]!;
+      return sseResponse([
+        'data: {"choices":[{"delta":{"reasoning_content":"Drafting a concise AGENTS.md update."}}]}\n\n',
+        `data: {"choices":[{"delta":{"content":${JSON.stringify(JSON.stringify(p))}}}]}\n\n`,
+        "data: [DONE]\n\n",
+      ]);
+    }) as typeof fetch;
+
+    const ctx: PiCommandContext = {
+      ui: {
+        notify() {},
+        custom(factory) {
+          let resolveDone: (value?: unknown) => void = () => {};
+          const promise = new Promise<unknown>((resolve) => {
+            resolveDone = resolve;
+          });
+          component = factory(
+            {
+              requestRender() {
+                if (component) {
+                  snapshots.push(component.render(120).join("\n"));
+                }
+              },
+            },
+            { fg: (_c: string, t: string) => t, bold: (t: string) => t },
+            { matches: () => false },
+            (value) => resolveDone(value),
+          );
+          return promise;
+        },
+      },
+      async reload() {},
+    };
+
+    await handleRetroCommand("dry-run", ctx, fx.configPath, undefined, appendEntry);
+
+    // Live TUI rendered both thinking tokens and model output as they streamed
+    assert.ok(
+      snapshots.some((s) => s.includes("Thinking:") && s.includes("Spotting recurring friction")),
+      "live TUI showed issue spotter thinking tokens",
+    );
+    assert.ok(
+      snapshots.some((s) => s.includes("Model output:") && s.includes("Rule one")),
+      "live TUI showed streamed model output",
+    );
+    assert.ok(
+      snapshots.some((s) => s.includes("Judge checking evidence and token ROI.")),
+      "live TUI showed judge thinking tokens",
+    );
+
+    // Persisted transcript entries include thinking and render it by default (collapsed)
+    const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+    const disc = entries
+      .filter((e) => e.type === "pi-retro-discussion")
+      .map((e) => e.data as RetroDiscussionEntryData);
+    const issuesEntry = disc.find((d) => d.kind === "issues");
+    const draftEntry = disc.find((d) => d.kind === "draft");
+    const verdictEntry = disc.find((d) => d.kind === "verdict");
+    assert.equal(issuesEntry?.thinking, "Spotting recurring friction across sessions.");
+    assert.equal(draftEntry?.thinking, "Drafting a concise AGENTS.md update.");
+    assert.equal(verdictEntry?.thinking, "Judge checking evidence and token ROI.");
+
+    const renderedVerdict = renderRetroDiscussion(
+      { type: "custom", customType: "pi-retro-discussion", data: verdictEntry },
+      { expanded: false },
+      theme,
+    )!.render(120).join("\n");
+    assert.ok(renderedVerdict.includes("thinking:"));
+    assert.ok(renderedVerdict.includes("Judge checking evidence and token ROI."));
+  } finally {
+    globalThis.fetch = originalFetch;
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("extractJson recovers from raw newlines, bad backslash escapes, inner code fences, prose brackets, and truncated arrays", () => {
+  // 1. Raw newlines and tabs inside string values
+  const withRawNewline = '{\n  "title": "Line 1\nLine 2\tindented"\n}';
+  assert.deepEqual(extractJson(withRawNewline), { title: "Line 1\nLine 2\tindented" });
+
+  // 2. Invalid backslash escapes (\_, \d, \$, Windows paths) inside strings
+  const withBadEscapes = '{"pattern": "\\d+ \\$HOME foo\\_bar C:\\Users\\dev"}';
+  assert.deepEqual(extractJson(withBadEscapes), { pattern: "\\d+ \\$HOME foo\\_bar C:\\Users\\dev" });
+
+  // 3. Outer ```json fence wrapping JSON whose content contains inner ```bash fences
+  const withInnerFence = [
+    "```json",
+    '{"id":"s1","content":"# Skill\\n```bash\\necho hi\\n```\\nDone"}',
+    "```",
+  ].join("\n");
+  assert.deepEqual(extractJson(withInnerFence), {
+    id: "s1",
+    content: "# Skill\n```bash\necho hi\n```\nDone",
+  });
+
+  // 4. Prose containing [1] before the actual JSON payload
+  const withProseBracket = 'Note [1]: here is the result:\n[{"id":"a","title":"T"}]';
+  assert.deepEqual(extractJson(withProseBracket), [{ id: "a", title: "T" }]);
+
+  // 5. Truncated JSON array recovers all complete leading objects
+  const truncatedArray = '[{"id":"a","ok":1},{"id":"b","ok":2},{"id":"c","title":"cut off mid';
+  assert.deepEqual(extractJson(truncatedArray), [
+    { id: "a", ok: 1 },
+    { id: "b", ok: 2 },
+  ]);
+});
+
+test("schema parsers tolerate wrapper objects, single-element arrays, string evidence, and casing", () => {
+  const issues = parseIssues(
+    JSON.stringify({
+      issues: [
+        { id: "i1", title: "T1", description: "D1", evidence: "session s1: err" },
+        { id: "broken-missing-desc", title: "Bad" },
+      ],
+    }),
+    0,
+  );
+  assert.equal(issues.length, 1);
+  assert.deepEqual(issues[0]?.evidence, ["session s1: err"]);
+
+  const proposal = parseSingleProposal(
+    JSON.stringify([
+      {
+        id: "p1",
+        action: "UPDATE",
+        path: "AGENTS.md",
+        title: "Tighten rule",
+        rationale: "Saves tokens",
+        evidence: "session s1: retry",
+        content: "# Harness\n",
+      },
+    ]),
+  );
+  assert.equal(proposal.action, "update");
+  assert.deepEqual(proposal.evidence, ["session s1: retry"]);
+
+  const verdict = parseJudgeVerdict(
+    JSON.stringify([{ verdict: "ADOPT", reason: "Good ROI.", oscillationRisk: "NONE" }]),
+  );
+  assert.equal(verdict.verdict, "adopt");
+  assert.equal(verdict.oscillationRisk, "none");
+});
+
+test("runRetro recovers on 2nd fresh retry when initial reply and 1st repair both fail JSON", async () => {
+  const fx = setupFixture();
+  try {
+    let calls = 0;
+    const llm: LlmClient = {
+      async complete() {
+        calls++;
+        if (calls <= 2) {
+          return '{"broken": "unterminated';
+        }
+        return "[]";
+      },
+    };
+    const result = await runRetro(fx.config, { dryRun: true, llm });
+    assert.equal(calls, 3);
+    assert.equal(result.proposalsReceived, 0);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("/retro streams thinking in the normal read area (aboveEditor widget) while pinning status at the bottom", async () => {
+  const fx = setupFixture();
+  const originalFetch = globalThis.fetch;
+  try {
+    let widgetComp: { render(width: number): string[] } | undefined;
+    let statusComp: { render(width: number): string[] } | undefined;
+    let widgetPlacement: string | undefined;
+    let widgetCleared = false;
+    const widgetSnapshots: string[] = [];
+    const statusSnapshots: string[] = [];
+
+    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; messages?: Array<{ content?: string }> };
+      if (body.model === "judge-model-b") {
+        return sseResponse([
+          'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Checking judge ROI."}}\n\n',
+          `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":${JSON.stringify(JSON.stringify({ verdict: "reject", reason: "One-off.", oscillationRisk: "none" }))}}}\n\n`,
+        ]);
+      }
+      const system = body.messages?.[0]?.content ?? "";
+      const user = body.messages?.[1]?.content ?? "";
+      if (system.includes("Issue Spotter")) {
+        return sseResponse([
+          'data: {"choices":[{"delta":{"reasoning_content":"Reading sessions carefully."}}]}\n\n',
+          `data: {"choices":[{"delta":{"content":${JSON.stringify(JSON.stringify([checkpointIssues[0]]))}}}]}\n\n`,
+          "data: [DONE]\n\n",
+        ]);
+      }
+      const p = checkpointProposalList.find((x) => x.id === firstJsonId(user)) ?? checkpointProposalList[0]!;
+      return sseResponse([
+        'data: {"choices":[{"delta":{"reasoning_content":"Drafting minimal rule."}}]}\n\n',
+        `data: {"choices":[{"delta":{"content":${JSON.stringify(JSON.stringify(p))}}}]}\n\n`,
+        "data: [DONE]\n\n",
+      ]);
+    }) as typeof fetch;
+
+    const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+    const ctx: PiCommandContext = {
+      ui: {
+        notify() {},
+        setWidget(key, content, opts) {
+          if (key !== "pi-retro-stream") {
+            return;
+          }
+          if (content === undefined) {
+            widgetCleared = true;
+            widgetComp = undefined;
+            return;
+          }
+          widgetPlacement = opts?.placement;
+          if (typeof content === "function") {
+            widgetComp = content(
+              {
+                requestRender() {
+                  if (widgetComp) {
+                    widgetSnapshots.push(widgetComp.render(120).join("\n"));
+                  }
+                },
+              },
+              theme,
+            );
+          }
+        },
+        custom(factory) {
+          let resolveDone: (value?: unknown) => void = () => {};
+          const promise = new Promise<unknown>((resolve) => {
+            resolveDone = resolve;
+          });
+          statusComp = factory(
+            {
+              requestRender() {
+                if (statusComp) {
+                  statusSnapshots.push(statusComp.render(120).join("\n"));
+                }
+              },
+            },
+            theme,
+            { matches: () => false },
+            (value) => resolveDone(value),
+          );
+          return promise;
+        },
+      },
+      async reload() {},
+    };
+
+    await handleRetroCommand("dry-run", ctx, fx.configPath);
+
+    assert.equal(widgetPlacement, "aboveEditor");
+    assert.equal(widgetCleared, true, "stream widget is cleared once /retro settles");
+    // Read area widget received thinking & model output
+    assert.ok(widgetSnapshots.some((s) => s.includes("Thinking:") && s.includes("Reading sessions carefully.")));
+    assert.ok(widgetSnapshots.some((s) => s.includes("Thinking:") && s.includes("Checking judge ROI.")));
+    assert.ok(widgetSnapshots.some((s) => s.includes("Model output:")));
+    // Minimal 1-line cancel bar stays compact and does NOT pin multi-line status or duplicate thinking
+    assert.ok(statusSnapshots.some((s) => s.includes("Esc: stop & save")));
+    assert.ok(statusSnapshots.every((s) => s.split("\n").length === 1), "cancel bar stays a single line");
+    assert.ok(statusSnapshots.every((s) => !s.includes("Reading sessions carefully.")));
+  } finally {
+    globalThis.fetch = originalFetch;
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }
 });

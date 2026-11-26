@@ -11,7 +11,7 @@ import {
 } from "./config.ts";
 import { getRecentCommits, revertCommit } from "./git.ts";
 import { resolveApiKey, type PiAuthResolver } from "./llm.ts";
-import { runRetro, loadCheckpoint, clearCheckpoint, type RetroProgress, type RetroRunResult } from "./retro.ts";
+import { runRetro, loadCheckpoint, clearCheckpoint, type RetroDiscussionEvent, type RetroProgress, type RetroRunResult, type RetroStreamEvent } from "./retro.ts";
 import { countSessions } from "./sessions.ts";
 import {
   DEFAULT_HARNESS_REPO,
@@ -42,9 +42,20 @@ export interface PiCustomComponentLike {
   invalidate(): void;
 }
 
+export type PiWidgetFactory = (
+  tui: PiTuiLike,
+  theme: unknown,
+) => PiEntryComponentLike;
+
 export interface PiUI {
   notify(message: string, level?: "info" | "warning" | "error"): void;
   setStatus?(key: string, text: string | undefined): void;
+  /** Render a persistent widget above or below the editor; pass undefined to clear. */
+  setWidget?(
+    key: string,
+    content: string[] | PiWidgetFactory | undefined,
+    options?: { placement?: "aboveEditor" | "belowEditor" },
+  ): void;
   /** Replaces the editor (blocking new input) until done() is called; undefined in non-TUI modes. */
   custom?(factory: (tui: PiTuiLike, theme: unknown, keybindings: PiKeybindingsLike, done: (value?: unknown) => void) => PiCustomComponentLike): Promise<unknown> | undefined;
   input?(prompt: string, placeholder?: string, opts?: { initialValue?: string }): Promise<string | undefined>;
@@ -224,7 +235,7 @@ export const DISCUSSION_ENTRY_TYPE = "pi-retro-discussion";
 export interface RetroDiscussionEntryData {
   version: 1;
   timestamp: string;
-  kind: "start" | "issues" | "draft" | "verdict" | "skipped";
+  kind: "start" | "issues" | "draft-start" | "draft" | "judge-start" | "verdict" | "skipped";
   // start
   dryRun?: boolean;
   resumed?: boolean;
@@ -232,9 +243,15 @@ export interface RetroDiscussionEntryData {
   judgeModel?: string;
   sessionsScanned?: number;
   maxProposals?: number;
+  // per-item progress & handover
+  index?: number;
+  total?: number;
+  model?: string;
+  issueDescription?: string;
   // issues
   issues?: Array<{ id: string; title: string; description: string; evidence: string[] }>;
   raw?: string;
+  thinking?: string;
   durationMs?: number;
   retries?: number;
   // draft / verdict / skipped
@@ -261,11 +278,18 @@ function formatDuration(ms?: number): string {
   return ms < 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`;
 }
 
+function formatItemCounter(index?: number, total?: number): string {
+  if (index !== undefined && total !== undefined && total > 0) {
+    return ` ${index}/${total}`;
+  }
+  return "";
+}
+
 /**
- * Render the discussion like a normal pi call: phase markers, the proposer's
- * reasoning, the judge's full reasoning, and per-call timing are visible by
- * default; expanding adds evidence, history, token-ROI and the raw model JSON.
- * Only header lines carry theme codes; body lines stay plain so they wrap safely.
+ * Render the discussion inline in the normal transcript flow: clear handover
+ * titles before and after each step (issues list, draft topic, draft, judge
+ * topic, judged), every model's thinking tokens, and per-call timing are
+ * visible by default; expanding adds evidence, history, token-ROI and raw JSON.
  */
 export function renderRetroDiscussion(
   entry: PiCustomEntryLike,
@@ -277,25 +301,43 @@ export function renderRetroDiscussion(
     return undefined;
   }
   const expanded = options.expanded;
-  const lines: string[] = [];
+  interface BodyLine {
+    text: string;
+    dim?: boolean;
+  }
+  let header = "";
+  const body: BodyLine[] = [];
   let hasMore = false;
   const pushRaw = (label: string, raw: string) => {
-    lines.push(`  ${label}:`);
+    body.push({ text: `  ${label}:` });
     for (const rl of raw.split("\n")) {
-      lines.push(`    ${rl}`);
+      body.push({ text: `    ${rl}` });
     }
   };
+  const pushThinking = (thinking?: string) => {
+    const trimmed = thinking?.trim();
+    if (!trimmed) {
+      return;
+    }
+    body.push({ text: "  thinking:", dim: true });
+    for (const tl of trimmed.split("\n")) {
+      body.push({ text: `    ${tl}`, dim: true });
+    }
+  };
+
+  const counter = formatItemCounter(data.index, data.total);
 
   if (data.kind === "start") {
     const flags = `${data.dryRun ? " (dry-run)" : ""}${data.resumed ? " (resumed)" : ""}`;
     const cap = data.maxProposals ? `up to ${data.maxProposals} proposal(s)` : "no proposal cap (ROI-gated)";
-    lines.push(
-      theme.fg(
-        "accent",
-        `▶ pi-retro started${flags} — ${data.sessionsScanned ?? 0} session(s) · ${cap}`,
-      ),
+    header = theme.fg(
+      "accent",
+      `▶ pi-retro started${flags} — ${data.sessionsScanned ?? 0} session(s) · ${cap}`,
     );
-    lines.push(`  proposer: ${data.proposerModel ?? "?"} · judge: ${data.judgeModel ?? "?"}`);
+    body.push({ text: `  proposer: ${data.proposerModel ?? "?"} · judge: ${data.judgeModel ?? "?"}` });
+    if (!data.resumed) {
+      body.push({ text: `  spotting issues across ${data.sessionsScanned ?? 0} session(s)…`, dim: true });
+    }
   } else if (data.kind === "issues" && data.issues) {
     const n = data.issues.length;
     const meta: string[] = [];
@@ -305,15 +347,20 @@ export function renderRetroDiscussion(
     if (data.retries) {
       meta.push(`${data.retries} JSON retry`);
     }
-    lines.push(
-      theme.fg("accent", `pi-retro found ${n} issue${n === 1 ? "" : "s"}${meta.length ? ` (${meta.join(", ")})` : ""} — drafting proposals next`),
+    const metaStr = meta.length ? ` (${meta.join(", ")})` : "";
+    header = theme.fg(
+      "accent",
+      n > 0
+        ? `── Issues found (${n})${metaStr} — drafting & judging next ──`
+        : `── No generalizable issues found${metaStr} ──`,
     );
+    pushThinking(data.thinking);
     for (const i of data.issues) {
-      lines.push(`  [${i.id}] ${i.title}`);
-      lines.push(`    problem: ${i.description}`);
+      body.push({ text: `  [${i.id}] ${i.title}` });
+      body.push({ text: `    problem: ${i.description}` });
       if (expanded) {
         for (const e of i.evidence) {
-          lines.push(`    evidence: ${e}`);
+          body.push({ text: `    evidence: ${e}` });
         }
       }
     }
@@ -321,24 +368,32 @@ export function renderRetroDiscussion(
       pushRaw("raw issue output", data.raw);
     }
     hasMore = Boolean(data.raw) || data.issues.some((i) => i.evidence.length > 0);
+  } else if (data.kind === "draft-start" && data.issueTitle) {
+    const modelTag = data.model ? ` (${data.model})` : "";
+    header = theme.fg("accent", `── Draft topic${counter}: ${data.issueTitle}${modelTag} ──`);
+    if (data.issueDescription) {
+      body.push({ text: `    problem: ${data.issueDescription}`, dim: true });
+    }
   } else if (data.kind === "draft" && data.proposal) {
     const took = data.durationMs !== undefined ? ` (took ${formatDuration(data.durationMs)})` : "";
     const retry = data.retries ? `, ${data.retries} JSON retry` : "";
-    lines.push(
-      theme.fg("accent", `pi-retro drafted proposal${took}${retry}: [${data.proposal.action}] ${data.proposal.title} (${data.proposal.path})`),
+    header = theme.fg(
+      "accent",
+      `── Draft${counter}${took}${retry}: [${data.proposal.action}] ${data.proposal.title} (${data.proposal.path}) ──`,
     );
+    pushThinking(data.thinking);
     if (data.issueTitle) {
-      lines.push(`    addresses issue: ${data.issueTitle}`);
+      body.push({ text: `    addresses issue: ${data.issueTitle}` });
     }
     if (data.proposal.rationale) {
-      lines.push(`    why: ${data.proposal.rationale}`);
+      body.push({ text: `    why: ${data.proposal.rationale}` });
     }
     if (expanded) {
       for (const e of data.proposal.evidence ?? []) {
-        lines.push(`    evidence: ${e}`);
+        body.push({ text: `    evidence: ${e}` });
       }
       if (data.proposal.historyCheck) {
-        lines.push(`    history: ${data.proposal.historyCheck}`);
+        body.push({ text: `    history: ${data.proposal.historyCheck}` });
       }
       if (data.proposal.content) {
         pushRaw("proposed file content", data.proposal.content);
@@ -347,20 +402,27 @@ export function renderRetroDiscussion(
         pushRaw("raw draft output", data.raw);
       }
     }
-    lines.push(`  → handing to judge`);
     hasMore = Boolean(data.raw || data.proposal.content || (data.proposal.evidence ?? []).length || data.proposal.historyCheck);
+  } else if (data.kind === "judge-start" && data.proposal) {
+    const modelTag = data.model ? ` (${data.model})` : "";
+    header = theme.fg(
+      "accent",
+      `── Judge topic${counter}: [${data.proposal.action}] ${data.proposal.title} (${data.proposal.path})${modelTag} ──`,
+    );
+    if (data.proposal.rationale) {
+      body.push({ text: `    why: ${data.proposal.rationale}`, dim: true });
+    }
   } else if (data.kind === "verdict" && data.proposal) {
     const adopt = data.verdict === "adopt";
     const icon = adopt ? theme.fg("success", "✓") : theme.fg("error", "✗");
     const took = data.durationMs !== undefined ? ` (took ${formatDuration(data.durationMs)})` : "";
-    lines.push(
-      `${icon} ${theme.fg("accent", `pi-retro judge ${adopt ? "adopted" : "rejected"}${took}: ${data.proposal.title} (${data.proposal.path})`)}`,
-    );
+    header = `${icon} ${theme.fg("accent", `Judged${counter} — ${adopt ? "adopted" : "rejected"}${took}: ${data.proposal.title} (${data.proposal.path})`)}`;
+    pushThinking(data.thinking);
     if (data.reason) {
-      lines.push(`    reason: ${data.reason}`);
+      body.push({ text: `    reason: ${data.reason}` });
     }
     if (data.oscillationRisk) {
-      lines.push(`    oscillation risk: ${data.oscillationRisk}`);
+      body.push({ text: `    oscillation risk: ${data.oscillationRisk}` });
     }
     if (expanded && data.tokenRoiBrief) {
       pushRaw("token cost / past-savings brief", data.tokenRoiBrief);
@@ -370,33 +432,140 @@ export function renderRetroDiscussion(
     }
     hasMore = Boolean(data.raw || data.tokenRoiBrief);
   } else if (data.kind === "skipped" && data.proposal) {
-    lines.push(
-      `${theme.fg("warning", "!")} ${theme.fg("accent", `pi-retro skipped: ${data.proposal.title} (${data.proposal.path})`)}`,
-    );
+    header = `${theme.fg("warning", "!")} ${theme.fg("accent", `Skipped${counter}: ${data.proposal.title} (${data.proposal.path})`)}`;
     if (data.reason) {
-      lines.push(`    reason: ${data.reason}`);
+      body.push({ text: `    reason: ${data.reason}` });
     }
   } else {
     return undefined;
   }
 
   if (!expanded && hasMore && options.keyHint) {
-    lines[0] += ` ${theme.fg("dim", `(${options.keyHint("app.tools.expand", "to expand")})`)}`;
+    header += ` ${theme.fg("dim", `(${options.keyHint("app.tools.expand", "to expand")})`)}`;
   }
 
   return {
     render(width: number): string[] {
       const max = Math.max(1, width - 1);
-      const out = [` ${lines[0]}`];
-      for (let i = 1; i < lines.length; i++) {
-        for (const w of wrapPlain(lines[i]!, max)) {
-          out.push(` ${w}`);
+      const out = [` ${header}`];
+      for (const item of body) {
+        for (const w of wrapPlain(item.text, max)) {
+          out.push(item.dim ? theme.fg("dim", ` ${w}`) : ` ${w}`);
         }
       }
       return out;
     },
     invalidate() {},
   };
+}
+
+function discussionEventToEntry(event: RetroDiscussionEvent): RetroDiscussionEntryData {
+  const timestamp = new Date().toISOString();
+  const lean = (p: { action: string; path: string; title: string }) => ({
+    action: p.action,
+    path: p.path,
+    title: p.title,
+  });
+  switch (event.type) {
+    case "start":
+      return {
+        version: 1,
+        timestamp,
+        kind: "start",
+        dryRun: event.dryRun,
+        resumed: event.resumed,
+        proposerModel: event.proposerModel,
+        judgeModel: event.judgeModel,
+        sessionsScanned: event.sessionsScanned,
+        maxProposals: event.maxProposals,
+      };
+    case "issues":
+      return {
+        version: 1,
+        timestamp,
+        kind: "issues",
+        issues: event.issues.map((i) => ({
+          id: i.id,
+          title: i.title,
+          description: i.description,
+          evidence: i.evidence,
+        })),
+        raw: event.raw,
+        thinking: event.thinking,
+        durationMs: event.durationMs,
+        retries: event.retries,
+      };
+    case "draft-start":
+      return {
+        version: 1,
+        timestamp,
+        kind: "draft-start",
+        index: event.index,
+        total: event.total,
+        model: event.model,
+        issueTitle: event.issue.title,
+        issueDescription: event.issue.description,
+      };
+    case "draft":
+      return {
+        version: 1,
+        timestamp,
+        kind: "draft",
+        index: event.index,
+        total: event.total,
+        proposal: {
+          ...lean(event.proposal),
+          rationale: event.proposal.rationale,
+          evidence: event.proposal.evidence,
+          historyCheck: event.proposal.historyCheck,
+          content: event.proposal.content,
+        },
+        issueTitle: event.issue.title,
+        raw: event.raw,
+        thinking: event.thinking,
+        durationMs: event.durationMs,
+        retries: event.retries,
+      };
+    case "judge-start":
+      return {
+        version: 1,
+        timestamp,
+        kind: "judge-start",
+        index: event.index,
+        total: event.total,
+        model: event.model,
+        proposal: {
+          ...lean(event.proposal),
+          rationale: event.proposal.rationale,
+        },
+      };
+    case "verdict":
+      return {
+        version: 1,
+        timestamp,
+        kind: "verdict",
+        index: event.index,
+        total: event.total,
+        proposal: lean(event.proposal),
+        verdict: event.verdict.verdict,
+        reason: event.verdict.reason,
+        oscillationRisk: event.verdict.oscillationRisk,
+        raw: event.raw,
+        thinking: event.thinking,
+        durationMs: event.durationMs,
+        tokenRoiBrief: event.tokenRoiBrief,
+      };
+    case "skipped":
+      return {
+        version: 1,
+        timestamp,
+        kind: "skipped",
+        index: event.index,
+        total: event.total,
+        proposal: lean(event.proposal),
+        reason: event.reason,
+      };
+  }
 }
 
 const CUSTOM_MODEL_OPTION = "Custom / enter manually…";
@@ -918,34 +1087,117 @@ export async function handleRetroCommand(
     const controller = new AbortController();
     let progress: RetroProgress | undefined;
     let phaseStart = Date.now();
-    let requestRender: (() => void) | undefined;
+    let requestCustomRender: (() => void) | undefined;
+    let requestWidgetRender: (() => void) | undefined;
     let closeCustom: ((value?: unknown) => void) | undefined;
     let result: RetroRunResult | undefined;
     let runError: unknown;
+    let activeTheme: PiThemeLike = { fg: (_c, text) => text, bold: (text) => text };
+    const useStreamWidget = Boolean(ctx.ui.setWidget);
 
-    const modelLabel = (m: ModelConfig) => `${m.piProvider ? `${m.piProvider}/` : ""}${m.model}`;
-    const renderLines = (width: number): string[] => {
-      const lines = [
-        `pi-retro${dryRun ? " (dry-run)" : ""}${checkpoint ? " (resumed)" : ""} — Esc: stop & save progress`,
-        progress ? formatRetroStatus(progress, Date.now() - phaseStart) : "starting…",
-        `Proposer: ${modelLabel(config.proposer)}${progress?.phase === "issues" || progress?.phase === "draft" ? "  <- thinking" : ""}`,
-        `Judge: ${modelLabel(config.judge)}${progress?.phase === "judge" ? "  <- thinking" : ""}`,
-      ];
-      if (progress?.preview && progress.preview.length > 0) {
-        lines.push("Issues found — proposals being drafted:");
-        for (const line of progress.preview) {
-          lines.push(`  ${line}`);
+    const requestAllRenders = () => {
+      requestWidgetRender?.();
+      requestCustomRender?.();
+    };
+
+    const adoptTheme = (theme: unknown) => {
+      if (
+        theme &&
+        typeof theme === "object" &&
+        typeof (theme as PiThemeLike).fg === "function" &&
+        typeof (theme as PiThemeLike).bold === "function"
+      ) {
+        activeTheme = theme as PiThemeLike;
+      }
+    };
+
+    // Live token stream state for the currently executing LLM call.
+    let streamState: "idle" | "thinking" | "text" = "idle";
+    let streamModel = "";
+    let streamThinking = "";
+    let streamText = "";
+    let lastStreamRender = 0;
+    let streamRenderTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const scheduleStreamRender = () => {
+      if (!requestCustomRender && !requestWidgetRender) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastStreamRender >= 50) {
+        lastStreamRender = now;
+        requestAllRenders();
+      } else if (!streamRenderTimer) {
+        streamRenderTimer = setTimeout(() => {
+          streamRenderTimer = undefined;
+          lastStreamRender = Date.now();
+          requestAllRenders();
+        }, 50);
+      }
+    };
+
+    const clampLine = (l: string, width: number) =>
+      l.length > width ? `${l.slice(0, Math.max(0, width - 1))}…` : l;
+
+    const isActiveLlmPhase = () =>
+      progress?.phase === "issues" || progress?.phase === "draft" || progress?.phase === "judge";
+
+    /**
+     * Render the live thinking + model output stream inline in the normal read area
+     * (right under the latest handover message), matching pi's usual streaming view.
+     */
+    const renderStreamLines = (width: number): string[] => {
+      const max = Math.max(1, width - 2);
+      const out: string[] = [];
+      if (streamThinking.length === 0 && streamText.length === 0) {
+        if (isActiveLlmPhase()) {
+          out.push(activeTheme.fg("dim", `  (${streamModel || "model"} waiting for tokens…)`));
+        }
+        return out;
+      }
+      if (streamThinking.length > 0) {
+        out.push(activeTheme.fg("dim", "Thinking:"));
+        for (const line of streamThinking.split("\n")) {
+          for (const wrapped of wrapPlain(line, max)) {
+            out.push(activeTheme.fg("dim", `  ${wrapped}`));
+          }
         }
       }
-      if (progress?.focus) {
-        lines.push(`Judging now: ${progress.focus}`);
+      if (streamText.length > 0) {
+        out.push(activeTheme.fg("accent", "Model output:"));
+        for (const line of streamText.split("\n")) {
+          for (const wrapped of wrapPlain(line, max)) {
+            out.push(`  ${wrapped}`);
+          }
+        }
       }
-      if (progress?.outcome) {
-        lines.push(`Last decision: ${progress.outcome}`);
-      }
-      return lines.map((l) => (l.length > width ? `${l.slice(0, Math.max(0, width - 1))}…` : l));
+      return out;
     };
-    const renderFallbackStatus = () => {
+
+    /**
+     * Minimal 1-line cancel/status bar replacing the editor while /retro runs.
+     * No pinned multi-line status panel and no scroll hijacking — pi keeps full
+     * native scrolling control over the transcript and live thinking flow.
+     */
+    const renderCancelBar = (width: number): string[] => {
+      const rendered: string[] = [];
+      if (!useStreamWidget) {
+        rendered.push(...renderStreamLines(width));
+      }
+      const status = progress
+        ? formatRetroStatus(progress, Date.now() - phaseStart)
+        : `retro${dryRun ? " (dry-run)" : ""}${checkpoint ? " (resumed)" : ""} · starting…`;
+      const activeSuffix =
+        isActiveLlmPhase() && streamModel
+          ? ` · ${streamModel} (${streamState === "text" ? "writing" : "thinking"})`
+          : "";
+      rendered.push(
+        activeTheme.fg("dim", clampLine(`${status}${activeSuffix} — Esc: stop & save`, width)),
+      );
+      return rendered;
+    };
+
+    const updateFooterStatus = () => {
       if (progress) {
         ctx.ui.setStatus?.("pi-retro", formatRetroStatus(progress, Date.now() - phaseStart));
       }
@@ -955,96 +1207,29 @@ export async function handleRetroCommand(
       dryRun,
       authResolver: createPiAuthResolver(ctx.modelRegistry),
       signal: controller.signal,
+      onStream: (event: RetroStreamEvent) => {
+        if (event.kind === "reset") {
+          streamState = "idle";
+          streamModel = event.model;
+          streamThinking = "";
+          streamText = "";
+        } else if (event.kind === "thinking") {
+          streamState = "thinking";
+          streamThinking += event.delta;
+        } else if (event.kind === "text") {
+          streamState = "text";
+          streamText += event.delta;
+        }
+        scheduleStreamRender();
+      },
       onDiscussion: (event) => {
-        if (!appendEntry) {
-          return;
-        }
-        const timestamp = new Date().toISOString();
-        const lean = (p: { action: string; path: string; title: string }) => ({
-          action: p.action,
-          path: p.path,
-          title: p.title,
-        });
-        if (event.type === "start") {
-          const data: RetroDiscussionEntryData = {
-            version: 1,
-            timestamp,
-            kind: "start",
-            dryRun: event.dryRun,
-            resumed: event.resumed,
-            proposerModel: event.proposerModel,
-            judgeModel: event.judgeModel,
-            sessionsScanned: event.sessionsScanned,
-            maxProposals: event.maxProposals,
-          };
-          appendEntry(DISCUSSION_ENTRY_TYPE, data);
-        } else if (event.type === "issues") {
-          const data: RetroDiscussionEntryData = {
-            version: 1,
-            timestamp,
-            kind: "issues",
-            issues: event.issues.map((i) => ({
-              id: i.id,
-              title: i.title,
-              description: i.description,
-              evidence: i.evidence,
-            })),
-            raw: event.raw,
-            durationMs: event.durationMs,
-            retries: event.retries,
-          };
-          appendEntry(DISCUSSION_ENTRY_TYPE, data);
-        } else if (event.type === "draft") {
-          const data: RetroDiscussionEntryData = {
-            version: 1,
-            timestamp,
-            kind: "draft",
-            proposal: {
-              ...lean(event.proposal),
-              rationale: event.proposal.rationale,
-              evidence: event.proposal.evidence,
-              historyCheck: event.proposal.historyCheck,
-              content: event.proposal.content,
-            },
-            issueTitle: event.issue.title,
-            raw: event.raw,
-            durationMs: event.durationMs,
-            retries: event.retries,
-          };
-          appendEntry(DISCUSSION_ENTRY_TYPE, data);
-        } else if (event.type === "verdict") {
-          const data: RetroDiscussionEntryData = {
-            version: 1,
-            timestamp,
-            kind: "verdict",
-            proposal: lean(event.proposal),
-            verdict: event.verdict.verdict,
-            reason: event.verdict.reason,
-            oscillationRisk: event.verdict.oscillationRisk,
-            raw: event.raw,
-            durationMs: event.durationMs,
-            tokenRoiBrief: event.tokenRoiBrief,
-          };
-          appendEntry(DISCUSSION_ENTRY_TYPE, data);
-        } else if (event.type === "skipped") {
-          const data: RetroDiscussionEntryData = {
-            version: 1,
-            timestamp,
-            kind: "skipped",
-            proposal: lean(event.proposal),
-            reason: event.reason,
-          };
-          appendEntry(DISCUSSION_ENTRY_TYPE, data);
-        }
+        appendEntry?.(DISCUSSION_ENTRY_TYPE, discussionEventToEntry(event));
       },
       onProgress: (p) => {
         progress = p;
         phaseStart = Date.now();
-        if (requestRender) {
-          requestRender();
-        } else {
-          renderFallbackStatus();
-        }
+        updateFooterStatus();
+        requestAllRenders();
       },
     }).then(
       (r) => {
@@ -1057,15 +1242,31 @@ export async function handleRetroCommand(
       closeCustom?.();
     });
 
-    // TUI: blocking progress screen (replaces the editor) until the run settles.
-    // Other modes: fall back to the footer status line.
+    // Normal read area: stream live thinking & model output inline with the transcript.
+    if (ctx.ui.setWidget) {
+      ctx.ui.setWidget(
+        "pi-retro-stream",
+        (tui, theme) => {
+          requestWidgetRender = () => tui.requestRender();
+          adoptTheme(theme);
+          return {
+            render: renderStreamLines,
+            invalidate() {},
+          };
+        },
+        { placement: "aboveEditor" },
+      );
+    }
+
+    // Minimal 1-line cancel bar (blocks new input & handles Esc without hijacking scroll).
     let customPromise: Promise<unknown> | undefined;
     if (ctx.ui.custom) {
-      customPromise = ctx.ui.custom((tui, _theme, keybindings, done) => {
+      customPromise = ctx.ui.custom((tui, theme, keybindings, done) => {
         closeCustom = done;
-        requestRender = () => tui.requestRender();
+        requestCustomRender = () => tui.requestRender();
+        adoptTheme(theme);
         return {
-          render: renderLines,
+          render: renderCancelBar,
           handleInput: (data: string) => {
             if (keybindings.matches(data, "tui.select.cancel")) {
               controller.abort();
@@ -1079,11 +1280,8 @@ export async function handleRetroCommand(
     }
 
     const timer = setInterval(() => {
-      if (requestRender) {
-        requestRender();
-      } else {
-        renderFallbackStatus();
-      }
+      updateFooterStatus();
+      requestAllRenders();
     }, 1000);
 
     try {
@@ -1094,6 +1292,10 @@ export async function handleRetroCommand(
       }
     } finally {
       clearInterval(timer);
+      if (streamRenderTimer) {
+        clearTimeout(streamRenderTimer);
+      }
+      ctx.ui.setWidget?.("pi-retro-stream", undefined);
       ctx.ui.setStatus?.("pi-retro", undefined);
     }
 

@@ -16,7 +16,7 @@ import {
   type HarnessFile,
 } from "./harness.ts";
 import { loadHarnessHistory } from "./history.ts";
-import { createFetchLlmClient, extractJson, DEFAULT_LLM_TIMEOUT_MS, type LlmClient, type LlmPrompt, type PiAuthResolver } from "./llm.ts";
+import { createFetchLlmClient, extractJson, DEFAULT_LLM_TIMEOUT_MS, type LlmClient, type LlmPrompt, type LlmStreamEvent, type PiAuthResolver } from "./llm.ts";
 import {
   collectRecentSessionsForHistoryCheck,
   collectSessions,
@@ -85,6 +85,15 @@ export interface RetroProgress {
   outcome?: string;
 }
 
+export interface RetroStreamEvent {
+  phase: "issues" | "draft" | "judge";
+  model: string;
+  label: string;
+  /** "reset" signals the start of a new LLM call; "thinking" / "text" carry streamed tokens. */
+  kind: "reset" | "thinking" | "text";
+  delta: string;
+}
+
 export interface RetroRunOptions {
   dryRun?: boolean;
   llm?: LlmClient;
@@ -93,6 +102,8 @@ export interface RetroRunOptions {
   onProgress?: (progress: RetroProgress) => void;
   /** Live, readable record of the proposer/judge discussion (for the transcript). */
   onDiscussion?: (event: RetroDiscussionEvent) => void;
+  /** Live token stream (thinking + output) for each LLM call during the run. */
+  onStream?: (event: RetroStreamEvent) => void;
   signal?: AbortSignal;
 }
 
@@ -114,26 +125,47 @@ export type RetroDiscussionEvent =
       type: "issues";
       issues: RetroIssue[];
       raw?: string;
+      thinking?: string;
       durationMs?: number;
       retries?: number;
+    }
+  | {
+      type: "draft-start";
+      index: number;
+      total: number;
+      model: string;
+      issue: RetroIssue;
     }
   | {
       type: "draft";
+      index: number;
+      total: number;
       issue: RetroIssue;
       proposal: Proposal;
       raw?: string;
+      thinking?: string;
       durationMs?: number;
       retries?: number;
     }
   | {
+      type: "judge-start";
+      index: number;
+      total: number;
+      model: string;
+      proposal: Proposal;
+    }
+  | {
       type: "verdict";
+      index: number;
+      total: number;
       proposal: Proposal;
       verdict: JudgeVerdict;
       raw?: string;
+      thinking?: string;
       durationMs?: number;
       tokenRoiBrief?: string;
     }
-  | { type: "skipped"; proposal: Proposal; reason: string };
+  | { type: "skipped"; index: number; total: number; proposal: Proposal; reason: string };
 
 /** Persisted mid-run state so an aborted /retro can be resumed with /retro. */
 export interface RetroCheckpoint {
@@ -414,11 +446,29 @@ function formatTokenRoiBrief(params: {
   return lines.join("\n");
 }
 
+function coerceEvidence(value: unknown, label: string): string[] {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? [trimmed] : [];
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((e): e is string => typeof e === "string")
+      .map((e) => e.trim())
+      .filter(Boolean);
+  }
+  if (value === undefined || value === null) {
+    return [];
+  }
+  throw new Error(`${label} field 'evidence' must be a string array.`);
+}
+
 function proposalFromObject(obj: Record<string, unknown>): Proposal {
   if (typeof obj.id !== "string" || obj.id.trim().length === 0) {
     throw new Error("Proposal missing non-empty string field 'id'.");
   }
-  if (typeof obj.action !== "string" || !VALID_ACTIONS.has(obj.action as ProposalAction)) {
+  const actionNorm = typeof obj.action === "string" ? obj.action.trim().toLowerCase() : "";
+  if (!VALID_ACTIONS.has(actionNorm as ProposalAction)) {
     throw new Error(`Proposal '${obj.id}' has invalid action: ${String(obj.action)}`);
   }
   if (typeof obj.path !== "string" || obj.path.trim().length === 0) {
@@ -430,9 +480,7 @@ function proposalFromObject(obj: Record<string, unknown>): Proposal {
   if (typeof obj.rationale !== "string" || obj.rationale.trim().length === 0) {
     throw new Error(`Proposal '${obj.id}' missing non-empty string field 'rationale'.`);
   }
-  if (!Array.isArray(obj.evidence) || !obj.evidence.every((e) => typeof e === "string")) {
-    throw new Error(`Proposal '${obj.id}' field 'evidence' must be a string array.`);
-  }
+  const evidence = coerceEvidence(obj.evidence, `Proposal '${obj.id}'`);
   const historyCheck =
     typeof obj.historyCheck === "string" ? obj.historyCheck.trim() : "";
   if (obj.content !== null && typeof obj.content !== "string") {
@@ -440,11 +488,11 @@ function proposalFromObject(obj: Record<string, unknown>): Proposal {
   }
   return {
     id: obj.id.trim(),
-    action: obj.action as ProposalAction,
+    action: actionNorm as ProposalAction,
     path: obj.path.trim(),
     title: obj.title.trim(),
     rationale: obj.rationale.trim(),
-    evidence: obj.evidence.map((e) => (e as string).trim()).filter(Boolean),
+    evidence,
     historyCheck,
     content: obj.content,
   };
@@ -466,7 +514,16 @@ export function parseProposals(rawText: string, maxProposals: number): Proposal[
 
 /** Parse a single drafted proposal object (phase 2 of the proposer). */
 export function parseSingleProposal(rawText: string): Proposal {
-  const parsed = extractJson(rawText);
+  let parsed = extractJson(rawText);
+  if (Array.isArray(parsed) && parsed.length > 0) {
+    parsed = parsed[0];
+  }
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const rec = parsed as Record<string, unknown>;
+    if (rec.proposal && typeof rec.proposal === "object" && !Array.isArray(rec.proposal)) {
+      parsed = rec.proposal;
+    }
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Draft output must be a single JSON object.");
   }
@@ -481,59 +538,87 @@ export interface RetroIssue {
   evidence: string[];
 }
 
+function issueFromObject(item: unknown): RetroIssue {
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    throw new Error("Each issue must be a JSON object.");
+  }
+  const obj = item as Record<string, unknown>;
+  if (typeof obj.id !== "string" || obj.id.trim().length === 0) {
+    throw new Error("Issue missing non-empty string field 'id'.");
+  }
+  if (typeof obj.title !== "string" || obj.title.trim().length === 0) {
+    throw new Error(`Issue '${obj.id}' missing non-empty string field 'title'.`);
+  }
+  if (typeof obj.description !== "string" || obj.description.trim().length === 0) {
+    throw new Error(`Issue '${obj.id}' missing non-empty string field 'description'.`);
+  }
+  const evidence = coerceEvidence(obj.evidence, `Issue '${obj.id}'`);
+  return {
+    id: obj.id.trim(),
+    title: obj.title.trim(),
+    description: obj.description.trim(),
+    evidence,
+  };
+}
+
 /** Parse the issue list: which generalizable problems the sessions reveal. */
 export function parseIssues(rawText: string, maxIssues: number): RetroIssue[] {
-  const parsed = extractJson(rawText);
+  let parsed = extractJson(rawText);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const rec = parsed as Record<string, unknown>;
+    const wrapped = rec.issues ?? rec.items ?? rec.problems;
+    if (Array.isArray(wrapped)) {
+      parsed = wrapped;
+    } else if (typeof rec.id === "string" && typeof rec.title === "string") {
+      parsed = [rec];
+    }
+  }
   if (!Array.isArray(parsed)) {
     throw new Error("Issue output must be a JSON array.");
   }
   const items = maxIssues > 0 ? parsed.slice(0, maxIssues) : parsed;
-  return items.map((item) => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      throw new Error("Each issue must be a JSON object.");
+  if (items.length === 0) {
+    return [];
+  }
+  const valid: RetroIssue[] = [];
+  let firstError: unknown;
+  for (const item of items) {
+    try {
+      valid.push(issueFromObject(item));
+    } catch (err) {
+      firstError ??= err;
     }
-    const obj = item as Record<string, unknown>;
-    if (typeof obj.id !== "string" || obj.id.trim().length === 0) {
-      throw new Error("Issue missing non-empty string field 'id'.");
-    }
-    if (typeof obj.title !== "string" || obj.title.trim().length === 0) {
-      throw new Error(`Issue '${obj.id}' missing non-empty string field 'title'.`);
-    }
-    if (typeof obj.description !== "string" || obj.description.trim().length === 0) {
-      throw new Error(`Issue '${obj.id}' missing non-empty string field 'description'.`);
-    }
-    if (!Array.isArray(obj.evidence) || !obj.evidence.every((e) => typeof e === "string")) {
-      throw new Error(`Issue '${obj.id}' field 'evidence' must be a string array.`);
-    }
-    return {
-      id: obj.id.trim(),
-      title: obj.title.trim(),
-      description: obj.description.trim(),
-      evidence: obj.evidence.map((e) => (e as string).trim()).filter(Boolean),
-    };
-  });
+  }
+  if (valid.length === 0 && firstError) {
+    throw firstError;
+  }
+  return valid;
 }
 
 export function parseJudgeVerdict(rawText: string): JudgeVerdict {
-  const parsed = extractJson(rawText);
+  let parsed = extractJson(rawText);
+  if (Array.isArray(parsed) && parsed.length > 0) {
+    parsed = parsed[0];
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Judge output must be a JSON object.");
   }
   const obj = parsed as Record<string, unknown>;
-  if (obj.verdict !== "adopt" && obj.verdict !== "reject") {
+  const verdictNorm = typeof obj.verdict === "string" ? obj.verdict.trim().toLowerCase() : "";
+  if (verdictNorm !== "adopt" && verdictNorm !== "reject") {
     throw new Error(`Invalid judge verdict: ${String(obj.verdict)}`);
   }
   if (typeof obj.reason !== "string" || obj.reason.trim().length === 0) {
     throw new Error("Judge output missing non-empty 'reason'.");
   }
-  const oscillationRisk =
-    typeof obj.oscillationRisk === "string" &&
-    VALID_RISKS.has(obj.oscillationRisk as "none" | "low" | "high")
-      ? (obj.oscillationRisk as "none" | "low" | "high")
-      : "low";
+  const riskNorm =
+    typeof obj.oscillationRisk === "string" ? obj.oscillationRisk.trim().toLowerCase() : "";
+  const oscillationRisk = VALID_RISKS.has(riskNorm as "none" | "low" | "high")
+    ? (riskNorm as "none" | "low" | "high")
+    : "low";
 
   return {
-    verdict: obj.verdict,
+    verdict: verdictNorm,
     reason: obj.reason.trim(),
     oscillationRisk,
   };
@@ -827,7 +912,7 @@ export async function runRetro(
     prompt: LlmPrompt,
     parse: (raw: string) => T,
     meta: {
-      phase: RetroProgress["phase"];
+      phase: "issues" | "draft" | "judge";
       label: string;
       retryLabel: string;
       step: number;
@@ -838,7 +923,7 @@ export async function runRetro(
       focus?: string;
       outcome?: string;
     },
-  ): Promise<{ value: T; raw: string; durationMs: number; retries: number }> => {
+  ): Promise<{ value: T; raw: string; thinking?: string; durationMs: number; retries: number }> => {
     const base = {
       phase: meta.phase,
       step: meta.step,
@@ -850,28 +935,90 @@ export async function runRetro(
       outcome: meta.outcome,
     };
     emit({ ...base, label: meta.label });
+    let thinking = "";
+    const streamTokens = (label: string) => {
+      options.onStream?.({
+        phase: meta.phase,
+        model: model.model,
+        label,
+        kind: "reset",
+        delta: "",
+      });
+      return (ev: LlmStreamEvent) => {
+        if (ev.kind === "thinking") {
+          thinking += ev.delta;
+        }
+        options.onStream?.({
+          phase: meta.phase,
+          model: model.model,
+          label,
+          kind: ev.kind,
+          delta: ev.delta,
+        });
+      };
+    };
     const start = Date.now();
-    const raw = await llm.complete(model, prompt, signal);
+    const raw = await llm.complete(model, prompt, signal, streamTokens(meta.label));
     callDurations.push(Date.now() - start);
     try {
-      return { value: parse(raw), raw, durationMs: Date.now() - start, retries: 0 };
-    } catch (err) {
+      return {
+        value: parse(raw),
+        raw,
+        thinking: thinking || undefined,
+        durationMs: Date.now() - start,
+        retries: 0,
+      };
+    } catch (firstErr) {
       throwIfAborted();
       emit({ ...base, label: meta.retryLabel });
-      const repairPrompt: LlmPrompt = {
-        system: prompt.system,
-        user: [
-          `Your previous reply was not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
-          "Return the corrected reply as ONLY strict JSON per the schema. Escape every double quote and newline inside string values (use \\\" and \\n). No markdown fences, no commentary.",
-          "",
-          "Previous reply:",
-          raw,
-        ].join("\n"),
-      };
-      const retryStart = Date.now();
-      const repaired = await llm.complete(model, repairPrompt, signal);
-      callDurations.push(Date.now() - retryStart);
-      return { value: parse(repaired), raw: repaired, durationMs: Date.now() - start, retries: 1 };
+      const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      const repairPrompt: LlmPrompt = raw.trim().length === 0
+        ? {
+            system: prompt.system,
+            user: `${prompt.user}\n\nIMPORTANT: Your previous reply produced no JSON output. Keep reasoning brief and return ONLY valid, compact JSON matching the schema.`,
+          }
+        : {
+            system: prompt.system,
+            user: [
+              `Your previous reply was not valid JSON: ${errMsg}`,
+              "Return the corrected reply as ONLY strict JSON per the schema. Escape every double quote, backslash, and newline inside string values (use \\\", \\\\, and \\n). No markdown fences, no commentary.",
+              "",
+              "Previous reply:",
+              raw.slice(0, 12_000),
+            ].join("\n"),
+          };
+      thinking = "";
+      const retry1Start = Date.now();
+      const repaired = await llm.complete(model, repairPrompt, signal, streamTokens(meta.retryLabel));
+      callDurations.push(Date.now() - retry1Start);
+      try {
+        return {
+          value: parse(repaired),
+          raw: repaired,
+          thinking: thinking || undefined,
+          durationMs: Date.now() - start,
+          retries: 1,
+        };
+      } catch {
+        throwIfAborted();
+        const retry2Label = `${meta.retryLabel} (2/2)`;
+        emit({ ...base, label: retry2Label });
+        const freshPrompt: LlmPrompt = {
+          system: prompt.system,
+          user: `${prompt.user}\n\nCRITICAL: Previous replies failed JSON parsing (${errMsg}). Keep reasoning very brief and output ONLY valid, compact JSON matching the schema. Properly escape all quotes, backslashes, and newlines.`,
+        };
+        thinking = "";
+        const retry2Start = Date.now();
+        const fresh = await llm.complete(model, freshPrompt, signal, streamTokens(retry2Label));
+        callDurations.push(Date.now() - retry2Start);
+        return {
+          value: parse(fresh),
+          raw: fresh,
+          thinking: thinking || undefined,
+          durationMs: Date.now() - start,
+          retries: 2,
+        };
+      }
     }
   };
 
@@ -883,7 +1030,7 @@ export async function runRetro(
   let rejected: RejectedOutcome[];
   let skipped: SkippedOutcome[];
   let completedBefore: number;
-  let issueMeta: { raw: string; durationMs: number; retries: number } | undefined;
+  let issueMeta: { raw: string; thinking?: string; durationMs: number; retries: number } | undefined;
 
   if (checkpoint) {
     nowIso = checkpoint.nowIso;
@@ -921,6 +1068,7 @@ export async function runRetro(
     issues = issueResult.value;
     issueMeta = {
       raw: issueResult.raw,
+      thinking: issueResult.thinking,
       durationMs: issueResult.durationMs,
       retries: issueResult.retries,
     };
@@ -962,6 +1110,8 @@ export async function runRetro(
       preview,
     });
     options.onDiscussion?.({ type: "issues", issues, ...issueMeta });
+  } else if (issueMeta) {
+    options.onDiscussion?.({ type: "issues", issues, ...issueMeta });
   }
 
   /** Announce a decision live and keep it visible as the "last decision" line. */
@@ -983,7 +1133,13 @@ export async function runRetro(
       outcome: lastOutcome,
     });
     if (kind === "skipped") {
-      options.onDiscussion?.({ type: "skipped", proposal, reason });
+      options.onDiscussion?.({
+        type: "skipped",
+        index: completedBefore + index + 1,
+        total: totalProposals,
+        proposal,
+        reason,
+      });
     }
   };
 
@@ -1008,6 +1164,13 @@ export async function runRetro(
     const remaining = 2 * (issues.length - issueIndex);
 
     // 1. Draft a proposal (solution) addressing this issue.
+    options.onDiscussion?.({
+      type: "draft-start",
+      index: globalIndex + 1,
+      total: totalProposals,
+      model: config.proposer.model,
+      issue,
+    });
     const draftTree = readHarnessTree(config.harnessRepo);
     const draftHistory = dryRun
       ? history
@@ -1023,7 +1186,7 @@ export async function runRetro(
       maxAgentsMdTokens: config.maxAgentsMdTokens,
     });
     let proposal: Proposal;
-    let draftResult: { raw: string; durationMs: number; retries: number };
+    let draftResult: { raw: string; thinking?: string; durationMs: number; retries: number };
     try {
       const r = await callJson(config.proposer, draftPrompt, parseSingleProposal, {
         phase: "draft",
@@ -1061,9 +1224,12 @@ export async function runRetro(
     }
     options.onDiscussion?.({
       type: "draft",
+      index: globalIndex + 1,
+      total: totalProposals,
       issue,
       proposal,
       raw: draftResult.raw,
+      thinking: draftResult.thinking,
       durationMs: draftResult.durationMs,
       retries: draftResult.retries,
     });
@@ -1127,8 +1293,16 @@ export async function runRetro(
     });
 
     // 3. Ask independent Judge model (fail-closed on any network/parse error)
+    options.onDiscussion?.({
+      type: "judge-start",
+      index: globalIndex + 1,
+      total: totalProposals,
+      model: config.judge.model,
+      proposal: safeProposal,
+    });
     let verdict: JudgeVerdict;
     let judgeRaw = "";
+    let judgeThinking: string | undefined;
     let judgeDurationMs = 0;
     try {
       const judgePrompt = buildJudgePrompt({
@@ -1153,6 +1327,7 @@ export async function runRetro(
       });
       verdict = judgeResult.value;
       judgeRaw = judgeResult.raw;
+      judgeThinking = judgeResult.thinking;
       judgeDurationMs = judgeResult.durationMs;
     } catch (err) {
       if (signal?.aborted) {
@@ -1178,9 +1353,12 @@ export async function runRetro(
     );
     options.onDiscussion?.({
       type: "verdict",
+      index: globalIndex + 1,
+      total: totalProposals,
       proposal: safeProposal,
       verdict,
       raw: judgeRaw,
+      thinking: judgeThinking,
       durationMs: judgeDurationMs,
       tokenRoiBrief,
     });
