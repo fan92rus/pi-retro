@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  loadEvalCases,
+  readHarnessTreeAtCommit,
+  runBenchmarkCompare,
+  runBenchmarkSingle,
+} from "./bench.ts";
+import {
   loadConfig,
   loadState,
   resolveConfigPath,
@@ -10,7 +16,8 @@ import {
   type ModelConfig,
 } from "./config.ts";
 import { getRecentCommits, revertCommit } from "./git.ts";
-import { resolveApiKey, type PiAuthResolver } from "./llm.ts";
+import { readHarnessTree } from "./harness.ts";
+import { createFetchLlmClient, resolveApiKey, type LlmClient, type PiAuthResolver } from "./llm.ts";
 import { runRetro, loadCheckpoint, clearCheckpoint, type RetroDiscussionEvent, type RetroProgress, type RetroRunResult, type RetroStreamEvent } from "./retro.ts";
 import { countSessions } from "./sessions.ts";
 import {
@@ -650,7 +657,8 @@ const USAGE = [
   "  /retro              Run improvement loop (blocks input; Esc stops & saves, /retro resumes)",
   "  /retro setup        Interactive setup (pick models from list, harness repo, optional git remote)",
   "  /retro dry-run      Run Collect -> Propose -> Judge without committing",
-  "  /retro status       Show harness repo, models, last run, checkpoint, and recent commits",
+  "  /retro bench [sha]  Run harness/evals/ benchmark (or A/B compare HEAD against commit <sha>)",
+  "  /retro status       Show harness repo, models, limits, evals, last run, and recent commits",
   "  /retro revert <sha> Revert a harness commit and reload pi",
   "  /retro discard      Drop the saved checkpoint of an interrupted run",
   "  /retro reset        Clear the session cursor so the next run re-scans all sessions",
@@ -969,6 +977,7 @@ export async function handleRetroCommand(
   configPath?: string,
   agentsLinkPath?: string,
   appendEntry?: (customType: string, data: unknown) => void,
+  llmOverride?: LlmClient,
 ): Promise<void> {
   const tokens = rawArgs.trim().split(/\s+/).filter(Boolean);
   const subcommand = tokens[0] ?? "";
@@ -1004,11 +1013,19 @@ export async function handleRetroCommand(
           ? commits.map((c) => `  ${c.sha} ${c.date.slice(0, 10)} ${c.subject}`)
           : ["  (no commits)"];
 
+      const evals = loadEvalCases(config.harnessRepo);
+      const manualEvals = evals.filter((e) => e.evalCase.source === "manual").length;
+      const autoFrictionEvals = evals.length - manualEvals;
+      const sessionsCap = config.maxSessionsPerRun > 0 ? String(config.maxSessionsPerRun) : "unlimited";
+      const benchCasesCap = config.benchmark.maxCasesPerRun > 0 ? String(config.benchmark.maxCasesPerRun) : "unlimited";
+      const frictionCap = config.benchmark.maxFrictionSamples > 0 ? String(config.benchmark.maxFrictionSamples) : "unlimited";
+
       const message = [
         `Harness repo: ${config.harnessRepo}`,
         `Proposer: ${config.proposer.provider}/${config.proposer.model}`,
         `Judge: ${config.judge.provider}/${config.judge.model}`,
-        `AGENTS.md token budget: ${config.maxAgentsMdTokens} est. tokens (history check: last ${config.maxHistoryCheckSessions} sessions)`,
+        `Limits: max ${sessionsCap} sessions/run | AGENTS.md budget: ${config.maxAgentsMdTokens} est. tokens | history check: last ${config.maxHistoryCheckSessions} sessions`,
+        `Benchmark: ${config.benchmark.enabled ? "enabled" : "disabled"} (${evals.length} eval(s): ${manualEvals} policy, ${autoFrictionEvals}/${frictionCap} auto-friction | cap: ${benchCasesCap}/proposal)`,
         `Last run: ${state.lastRunIso ?? "never"}`,
         `Interrupted run: ${checkpoint ? `${checkpoint.pending.length}/${checkpoint.totalProposals} proposal(s) pending — /retro resumes, /retro discard drops` : "none"}`,
         "Recent harness commits:",
@@ -1020,6 +1037,70 @@ export async function handleRetroCommand(
         `pi-retro status failed: ${err instanceof Error ? err.message : String(err)}`,
         "error",
       );
+    }
+    return;
+  }
+
+  if (subcommand === "bench") {
+    const compareSha = tokens[1];
+    try {
+      const evalCases = loadEvalCases(config.harnessRepo);
+      if (evalCases.length === 0) {
+        ctx.ui.notify(
+          `No eval cases found in ${path.join(config.harnessRepo, "evals")}.\nAdd policy JSON files there or adopt proposals via /retro to auto-capture friction samples.`,
+          "info",
+        );
+        return;
+      }
+
+      const authResolver = createPiAuthResolver(ctx.modelRegistry);
+      const llm = llmOverride ?? createFetchLlmClient(fetch, authResolver);
+      const runnerModel = config.benchmark.model ?? config.proposer;
+      const currentTree = readHarnessTree(config.harnessRepo);
+
+      if (compareSha) {
+        ctx.ui.setStatus?.("pi-retro", `bench: comparing ${compareSha} -> HEAD (${evalCases.length} evals)…`);
+        const baselineTree = readHarnessTreeAtCommit(config.harnessRepo, compareSha);
+        const result = await runBenchmarkCompare({
+          evalCases,
+          baselineTree,
+          candidateTree: currentTree,
+          runnerModel,
+          judgeModel: config.judge,
+          llm,
+        });
+        const lines = [
+          `pi-retro bench (${compareSha} -> HEAD): ${result.summary}`,
+          ...result.results.map((r) => {
+            const tag = r.regressed ? "REGRESS" : r.candidatePass ? "PASS" : "FAIL";
+            return `  [${tag}] ${r.id} (${r.kind}, winner: ${r.winner}): ${r.reason}`;
+          }),
+        ];
+        ctx.ui.notify(lines.join("\n"), result.passed ? "info" : "warning");
+      } else {
+        ctx.ui.setStatus?.("pi-retro", `bench: running ${evalCases.length} eval(s)…`);
+        const result = await runBenchmarkSingle({
+          evalCases,
+          tree: currentTree,
+          runnerModel,
+          judgeModel: config.judge,
+          llm,
+        });
+        const lines = [
+          `pi-retro bench (HEAD): ${result.summary}`,
+          ...result.results.map(
+            (r) => `  [${r.passed ? "PASS" : "FAIL"}] ${r.id} (${r.kind}): ${r.reason}`,
+          ),
+        ];
+        ctx.ui.notify(lines.join("\n"), result.failedCount === 0 ? "info" : "warning");
+      }
+    } catch (err) {
+      ctx.ui.notify(
+        `pi-retro bench failed: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+      );
+    } finally {
+      ctx.ui.setStatus?.("pi-retro", undefined);
     }
     return;
   }
@@ -1360,7 +1441,7 @@ export default function piRetroExtension(pi: PiExtensionAPI): void {
   });
 
   pi.registerCommand("retro", {
-    description: "Offline harness improvement loop (/retro [setup|dry-run|status|revert <sha>])",
+    description: "Offline harness improvement loop (/retro [setup|dry-run|bench|status|revert <sha>])",
     handler: async (args, ctx) => {
       await handleRetroCommand(args, ctx, undefined, undefined, appendEntry);
     },

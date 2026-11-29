@@ -72,12 +72,21 @@ export function resolveHarnessPath(
   };
 }
 
-export function readHarnessTree(harnessRepo: string): HarnessFile[] {
+export function isProtectedEvalPath(relativePath: string): boolean {
+  const norm = relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+  return norm === "evals" || norm.startsWith("evals/");
+}
+
+export function readHarnessTree(
+  harnessRepo: string,
+  options?: { includeEvals?: boolean },
+): HarnessFile[] {
   const repoRoot = path.resolve(harnessRepo);
   if (!fs.existsSync(repoRoot)) {
     return [];
   }
 
+  const includeEvals = options?.includeEvals ?? false;
   const files: HarnessFile[] = [];
 
   function walk(currentDir: string, relPrefix: string): void {
@@ -90,6 +99,10 @@ export function readHarnessTree(harnessRepo: string): HarnessFile[] {
       }
       const fullPath = path.join(currentDir, entry.name);
       const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+
+      if (!includeEvals && isProtectedEvalPath(relPath)) {
+        continue;
+      }
 
       if (entry.isDirectory()) {
         walk(fullPath, relPath);
@@ -107,8 +120,15 @@ export function readHarnessTree(harnessRepo: string): HarnessFile[] {
 export function applyHarnessEdit(
   harnessRepo: string,
   edit: { path: string; content: string | null },
+  options?: { allowEvalWrite?: boolean },
 ): ResolvedHarnessPath {
   const target = resolveHarnessPath(harnessRepo, edit.path);
+
+  if (!options?.allowEvalWrite && isProtectedEvalPath(target.relativePath)) {
+    throw new Error(
+      `Refusing to modify protected eval path '${target.relativePath}' (evals/ cannot be edited by proposals).`,
+    );
+  }
 
   if (edit.content === null) {
     if (target.relativePath === "DECISIONS.md") {

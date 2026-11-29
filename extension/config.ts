@@ -17,6 +17,15 @@ export interface ModelConfig {
   timeoutMs?: number;
 }
 
+export interface BenchmarkConfig {
+  enabled: boolean;
+  maxCasesPerRun: number;
+  autoCaptureFriction: boolean;
+  maxFrictionSamples: number;
+  /** Optional dedicated model for running benchmark completions (defaults to proposer). */
+  model?: ModelConfig;
+}
+
 export interface RetroConfig {
   harnessRepo: string;
   sessionsDir: string;
@@ -24,10 +33,12 @@ export interface RetroConfig {
   proposer: ModelConfig;
   judge: ModelConfig;
   maxProposalsPerRun: number;
+  maxSessionsPerRun: number;
   maxExcerptChars: number;
   maxHistoryChars: number;
   maxAgentsMdTokens: number;
   maxHistoryCheckSessions: number;
+  benchmark: BenchmarkConfig;
 }
 
 export interface RetroState {
@@ -38,10 +49,15 @@ export interface RetroState {
 export const DEFAULT_CONFIG_PATH = "~/.pi/agent/pi-retro.json";
 export const DEFAULT_HARNESS_REPO = "~/.pi/agent/pi-retro-harness";
 export const DEFAULT_MAX_PROPOSALS = 0;
+export const DEFAULT_MAX_SESSIONS_PER_RUN = 25;
 export const DEFAULT_MAX_EXCERPT_CHARS = 500;
 export const DEFAULT_MAX_HISTORY_CHARS = 60_000;
 export const DEFAULT_MAX_AGENTS_MD_TOKENS = 400;
 export const DEFAULT_MAX_HISTORY_CHECK_SESSIONS = 10;
+export const DEFAULT_BENCHMARK_ENABLED = true;
+export const DEFAULT_BENCHMARK_MAX_CASES = 10;
+export const DEFAULT_BENCHMARK_AUTO_CAPTURE_FRICTION = true;
+export const DEFAULT_BENCHMARK_MAX_FRICTION_SAMPLES = 20;
 
 export function expandHome(filePath: string): string {
   if (filePath === "~") {
@@ -167,6 +183,18 @@ export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
     maxProposalsPerRun = raw.maxProposalsPerRun;
   }
 
+  let maxSessionsPerRun = DEFAULT_MAX_SESSIONS_PER_RUN;
+  if (raw.maxSessionsPerRun !== undefined) {
+    if (
+      typeof raw.maxSessionsPerRun !== "number" ||
+      !Number.isInteger(raw.maxSessionsPerRun) ||
+      raw.maxSessionsPerRun < 0
+    ) {
+      throw new Error("Invalid config.maxSessionsPerRun: expected a non-negative integer (0 = unlimited).");
+    }
+    maxSessionsPerRun = raw.maxSessionsPerRun;
+  }
+
   let maxExcerptChars = DEFAULT_MAX_EXCERPT_CHARS;
   if (raw.maxExcerptChars !== undefined) {
     if (
@@ -218,6 +246,57 @@ export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
     maxHistoryCheckSessions = raw.maxHistoryCheckSessions;
   }
 
+  let benchmark: BenchmarkConfig = {
+    enabled: DEFAULT_BENCHMARK_ENABLED,
+    maxCasesPerRun: DEFAULT_BENCHMARK_MAX_CASES,
+    autoCaptureFriction: DEFAULT_BENCHMARK_AUTO_CAPTURE_FRICTION,
+    maxFrictionSamples: DEFAULT_BENCHMARK_MAX_FRICTION_SAMPLES,
+  };
+  if (raw.benchmark !== undefined) {
+    if (!isRecord(raw.benchmark)) {
+      throw new Error("Invalid config.benchmark: expected an object.");
+    }
+    if (raw.benchmark.enabled !== undefined) {
+      if (typeof raw.benchmark.enabled !== "boolean") {
+        throw new Error("Invalid config.benchmark.enabled: expected a boolean.");
+      }
+      benchmark.enabled = raw.benchmark.enabled;
+    }
+    if (raw.benchmark.maxCasesPerRun !== undefined) {
+      if (
+        typeof raw.benchmark.maxCasesPerRun !== "number" ||
+        !Number.isInteger(raw.benchmark.maxCasesPerRun) ||
+        raw.benchmark.maxCasesPerRun < 0
+      ) {
+        throw new Error(
+          "Invalid config.benchmark.maxCasesPerRun: expected a non-negative integer (0 = unlimited).",
+        );
+      }
+      benchmark.maxCasesPerRun = raw.benchmark.maxCasesPerRun;
+    }
+    if (raw.benchmark.autoCaptureFriction !== undefined) {
+      if (typeof raw.benchmark.autoCaptureFriction !== "boolean") {
+        throw new Error("Invalid config.benchmark.autoCaptureFriction: expected a boolean.");
+      }
+      benchmark.autoCaptureFriction = raw.benchmark.autoCaptureFriction;
+    }
+    if (raw.benchmark.maxFrictionSamples !== undefined) {
+      if (
+        typeof raw.benchmark.maxFrictionSamples !== "number" ||
+        !Number.isInteger(raw.benchmark.maxFrictionSamples) ||
+        raw.benchmark.maxFrictionSamples < 0
+      ) {
+        throw new Error(
+          "Invalid config.benchmark.maxFrictionSamples: expected a non-negative integer (0 = unlimited).",
+        );
+      }
+      benchmark.maxFrictionSamples = raw.benchmark.maxFrictionSamples;
+    }
+    if (raw.benchmark.model !== undefined) {
+      benchmark.model = validateModelConfig(raw.benchmark.model, "benchmark.model");
+    }
+  }
+
   return {
     harnessRepo: path.resolve(expandHome(harnessRepo)),
     sessionsDir: path.resolve(expandHome(raw.sessionsDir.trim())),
@@ -225,10 +304,12 @@ export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
     proposer,
     judge,
     maxProposalsPerRun,
+    maxSessionsPerRun,
     maxExcerptChars,
     maxHistoryChars,
     maxAgentsMdTokens,
     maxHistoryCheckSessions,
+    benchmark,
   };
 }
 

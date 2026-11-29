@@ -80,6 +80,10 @@ function setupFixture(): {
     },
     maxProposalsPerRun: 3,
     maxExcerptChars: 500,
+    benchmark: {
+      enabled: false,
+      autoCaptureFriction: false,
+    },
   };
 
   fs.writeFileSync(configPath, JSON.stringify(rawConfig, null, 2), "utf8");

@@ -26,6 +26,18 @@ export interface FrictionSignal {
   detail: string;
 }
 
+export interface FrictionContextTurn {
+  role: "user" | "assistant" | "toolResult";
+  text: string;
+}
+
+export interface FrictionSnapshot {
+  kind: FrictionSignal["kind"];
+  detail: string;
+  /** Scrubbed turns leading up to the friction event (for counterfactual replay evals). */
+  context: FrictionContextTurn[];
+}
+
 export interface SessionDigest {
   sessionId: string;
   filePath: string;
@@ -35,6 +47,7 @@ export interface SessionDigest {
   turnCount: number;
   toolErrorCount: number;
   frictionSignals: FrictionSignal[];
+  frictionSnapshots?: FrictionSnapshot[];
   excerpts: string[];
 }
 
@@ -43,6 +56,8 @@ export interface CollectSessionsOptions {
   lastRunIso: string | null;
   processedSessions?: Record<string, number>;
   maxExcerptChars: number;
+  /** Max unprocessed sessions to scan per run (newest first; 0 or omitted = unlimited). */
+  maxSessionsPerRun?: number;
 }
 
 interface RawEntry {
@@ -225,11 +240,34 @@ export function buildSessionDigest(
   const { header, messages } = parseSessionJsonl(rawContent, fallbackId);
 
   const frictionSignals: FrictionSignal[] = [];
+  const frictionSnapshots: FrictionSnapshot[] = [];
   const excerpts: string[] = [];
+  const recentTurns: FrictionContextTurn[] = [];
   let toolErrorCount = 0;
   let lastToolCallSignature = "";
   let consecutiveSameToolCount = 0;
   let previousWasError = false;
+
+  const pushTurn = (role: FrictionContextTurn["role"], text: string) => {
+    if (!text) {
+      return;
+    }
+    recentTurns.push({ role, text });
+    if (recentTurns.length > 6) {
+      recentTurns.shift();
+    }
+  };
+
+  const recordFriction = (kind: FrictionSignal["kind"], detail: string) => {
+    frictionSignals.push({ kind, detail });
+    if (frictionSnapshots.length < 8 && recentTurns.length > 0) {
+      frictionSnapshots.push({
+        kind,
+        detail,
+        context: recentTurns.slice(-4).map((t) => ({ ...t })),
+      });
+    }
+  };
 
   for (const msg of messages) {
     const scrubbedText = scrubSecrets(msg.text);
@@ -243,11 +281,9 @@ export function buildSessionDigest(
         CORRECTION_PATTERNS.some((re) => re.test(scrubbedText)) ||
         (previousWasError && scrubbedText.trim().length > 0 && scrubbedText.trim().length < 220);
       if (isCorrection && shortText) {
-        frictionSignals.push({
-          kind: "user_correction",
-          detail: shortText,
-        });
+        recordFriction("user_correction", shortText);
       }
+      pushTurn("user", shortText);
       previousWasError = false;
     } else if (msg.role === "assistant") {
       const toolSummary = msg.toolCalls.length > 0 ? ` [tools: ${msg.toolCalls.join(", ")}]` : "";
@@ -260,10 +296,10 @@ export function buildSessionDigest(
         if (sig === lastToolCallSignature) {
           consecutiveSameToolCount += 1;
           if (consecutiveSameToolCount === 2) {
-            frictionSignals.push({
-              kind: "repeated_tool",
-              detail: `Repeated tool call pattern (${sig}) 3+ times consecutively`,
-            });
+            recordFriction(
+              "repeated_tool",
+              `Repeated tool call pattern (${sig}) 3+ times consecutively`,
+            );
           }
         } else {
           lastToolCallSignature = sig;
@@ -272,11 +308,9 @@ export function buildSessionDigest(
       }
 
       if (msg.aborted) {
-        frictionSignals.push({
-          kind: "abort",
-          detail: shortText || "Assistant turn aborted or errored",
-        });
+        recordFriction("abort", shortText || "Assistant turn aborted or errored");
       }
+      pushTurn("assistant", `${toolSummary ? `${toolSummary.trim()} ` : ""}${shortText}`.trim());
       previousWasError = false;
     } else if (msg.role === "toolResult") {
       const toolLabel = msg.toolName ?? "tool";
@@ -284,11 +318,9 @@ export function buildSessionDigest(
         toolErrorCount += 1;
         previousWasError = true;
         const detail = `${toolLabel} error: ${shortText || "(no error output)"}`;
-        frictionSignals.push({
-          kind: "tool_error",
-          detail,
-        });
+        recordFriction("tool_error", detail);
         excerpts.push(`TOOL_ERROR(${toolLabel}): ${shortText || "(no error output)"}`);
+        pushTurn("toolResult", `TOOL_ERROR(${toolLabel}): ${shortText || "(no error output)"}`);
       } else {
         previousWasError = false;
       }
@@ -304,6 +336,7 @@ export function buildSessionDigest(
     turnCount: messages.length,
     toolErrorCount,
     frictionSignals,
+    frictionSnapshots,
     excerpts,
   };
 }
@@ -338,13 +371,14 @@ export function countSessions(sessionsDir: string): number {
 export function collectSessions(options: CollectSessionsOptions): {
   digests: SessionDigest[];
   processedMap: Record<string, number>;
+  skippedSessionCount: number;
 } {
   const files = listJsonlFiles(options.sessionsDir);
   const lastRunMs = options.lastRunIso ? Date.parse(options.lastRunIso) : null;
   const previousMap = options.processedSessions ?? {};
   const processedMap: Record<string, number> = { ...previousMap };
-  const digests: SessionDigest[] = [];
 
+  const candidates: Array<{ filePath: string; mtimeMs: number }> = [];
   for (const filePath of files) {
     let stat: fs.Stats;
     try {
@@ -361,6 +395,21 @@ export function collectSessions(options: CollectSessionsOptions): {
       continue;
     }
 
+    candidates.push({ filePath, mtimeMs: stat.mtimeMs });
+  }
+
+  const maxSessions = options.maxSessionsPerRun ?? 0;
+  let selected = candidates;
+  let skippedSessionCount = 0;
+  if (maxSessions > 0 && candidates.length > maxSessions) {
+    // Newest sessions first so heavy users always inspect their latest friction
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    selected = candidates.slice(0, maxSessions);
+    skippedSessionCount = candidates.length - selected.length;
+  }
+
+  const digests: SessionDigest[] = [];
+  for (const { filePath, mtimeMs } of selected) {
     let rawContent: string;
     try {
       rawContent = fs.readFileSync(filePath, "utf8");
@@ -368,14 +417,14 @@ export function collectSessions(options: CollectSessionsOptions): {
       continue;
     }
 
-    const digest = buildSessionDigest(rawContent, filePath, stat.mtimeMs, options.maxExcerptChars);
-    processedMap[filePath] = stat.mtimeMs;
+    const digest = buildSessionDigest(rawContent, filePath, mtimeMs, options.maxExcerptChars);
+    processedMap[filePath] = mtimeMs;
     if (digest.turnCount > 0) {
       digests.push(digest);
     }
   }
 
-  return { digests, processedMap };
+  return { digests, processedMap, skippedSessionCount };
 }
 
 export function collectRecentSessionsForHistoryCheck(

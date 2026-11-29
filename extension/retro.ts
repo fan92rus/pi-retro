@@ -9,8 +9,17 @@ import {
   type ProposalAction,
 } from "./git.ts";
 import {
+  applyVirtualEdit,
+  buildFrictionEvalFromProposal,
+  loadEvalCases,
+  runBenchmarkCompare,
+  selectEvalCases,
+  writeAndPruneFrictionEval,
+} from "./bench.ts";
+import {
   applyHarnessEdit,
   formatHarnessTree,
+  isProtectedEvalPath,
   readHarnessTree,
   resolveHarnessPath,
   type HarnessFile,
@@ -48,6 +57,7 @@ export interface AdoptedOutcome {
   title: string;
   sha: string | null;
   reason: string;
+  benchmarkSummary?: string;
 }
 
 export interface RejectedOutcome {
@@ -67,7 +77,7 @@ export interface SkippedOutcome {
 }
 
 export interface RetroProgress {
-  phase: "collect" | "history" | "issues" | "draft" | "judge" | "apply";
+  phase: "collect" | "history" | "issues" | "draft" | "judge" | "bench" | "apply";
   label: string;
   step: number;
   totalSteps: number;
@@ -804,6 +814,9 @@ export function formatRetroSummary(result: Omit<RetroRunResult, "summary">): str
     const shaSuffix = item.sha ? ` (${item.sha})` : " (dry-run)";
     lines.push(`  + [${item.action}] ${item.title} [${item.path}]${shaSuffix}`);
     lines.push(`    judge: ${truncateReason(item.reason, 240)}`);
+    if (item.benchmarkSummary) {
+      lines.push(`    bench: ${item.benchmarkSummary}`);
+    }
   }
 
   for (const item of result.rejected) {
@@ -867,6 +880,7 @@ export async function runRetro(
     lastRunIso: state.lastRunIso,
     processedSessions: state.processedSessions,
     maxExcerptChars: config.maxExcerptChars,
+    maxSessionsPerRun: config.maxSessionsPerRun,
   });
 
   if (!checkpoint && digests.length === 0) {
@@ -1239,6 +1253,9 @@ export async function runRetro(
     try {
       const resolved = resolveHarnessPath(config.harnessRepo, proposal.path);
       normalizedPath = resolved.relativePath;
+      if (isProtectedEvalPath(normalizedPath)) {
+        throw new Error("Cannot modify protected evals/ path.");
+      }
       if (proposal.content === null && normalizedPath === "DECISIONS.md") {
         throw new Error("Cannot delete DECISIONS.md.");
       }
@@ -1363,8 +1380,100 @@ export async function runRetro(
       tokenRoiBrief,
     });
 
-    // 3. Apply or log rejection
+    // 3. Optional lightweight benchmark gate (only on Judge-adopted proposals) + Apply or log rejection
     if (verdict.verdict === "adopt") {
+      let benchmarkSummary: string | undefined;
+      if (config.benchmark.enabled) {
+        const allEvals = loadEvalCases(config.harnessRepo);
+        if (allEvals.length > 0) {
+          const selectedEvals = selectEvalCases(allEvals, {
+            maxCases: config.benchmark.maxCasesPerRun,
+            targetPath: safeProposal.path,
+          });
+          emit({
+            phase: "bench",
+            label: `benchmarking proposal ${globalIndex + 1}/${totalProposals} (${selectedEvals.length} eval(s))`,
+            step: 3 + 2 * issueIndex,
+            totalSteps,
+            remainingCalls: remaining - 1,
+            preview,
+            focus: `[bench] ${safeProposal.title} (${selectedEvals.length}/${allEvals.length} evals)`,
+            outcome: lastOutcome,
+          });
+          try {
+            const candidateTree = applyVirtualEdit(currentTree, {
+              path: safeProposal.path,
+              content: safeProposal.content,
+            });
+            const bench = await runBenchmarkCompare({
+              evalCases: selectedEvals,
+              totalCasesAvailable: allEvals.length,
+              baselineTree: currentTree,
+              candidateTree,
+              focusPath: safeProposal.path,
+              runnerModel: config.benchmark.model ?? config.proposer,
+              judgeModel: config.judge,
+              llm,
+              signal,
+            });
+            benchmarkSummary = bench.summary;
+            if (!bench.passed) {
+              const regressedIds = bench.results
+                .filter((r) => r.regressed)
+                .map((r) => `${r.id}: ${r.reason}`)
+                .join("; ");
+              const benchReason = `Benchmark regression (${bench.summary})${regressedIds ? ` — ${regressedIds}` : ""}`;
+              const benchVerdict: JudgeVerdict = {
+                verdict: "reject",
+                reason: benchReason,
+                oscillationRisk: verdict.oscillationRisk,
+              };
+              let decisionSha: string | null = null;
+              if (!dryRun) {
+                try {
+                  const commit = commitRejection(
+                    config.harnessRepo,
+                    safeProposal,
+                    benchVerdict,
+                    config.proposer.model,
+                    config.judge.model,
+                    nowIso,
+                  );
+                  decisionSha = commit.sha;
+                } catch {
+                  decisionSha = null;
+                }
+              }
+              rejected.push({
+                id: safeProposal.id,
+                path: safeProposal.path,
+                title: safeProposal.title,
+                reason: benchReason,
+                oscillationRisk: verdict.oscillationRisk,
+                decisionSha,
+              });
+              emitDecision(issueIndex, "rejected", safeProposal, benchReason);
+              persistProgress(issueIndex + 1);
+              continue;
+            }
+          } catch (err) {
+            if (signal?.aborted) {
+              throw err;
+            }
+            const reason = `Benchmark failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`;
+            skipped.push({
+              id: safeProposal.id,
+              path: safeProposal.path,
+              title: safeProposal.title,
+              reason,
+            });
+            emitDecision(issueIndex, "skipped", safeProposal, reason);
+            persistProgress(issueIndex + 1);
+            continue;
+          }
+        }
+      }
+
       if (dryRun) {
         adopted.push({
           id: safeProposal.id,
@@ -1373,6 +1482,7 @@ export async function runRetro(
           title: safeProposal.title,
           sha: null,
           reason: verdict.reason,
+          ...(benchmarkSummary ? { benchmarkSummary } : {}),
         });
       } else {
         try {
@@ -1380,12 +1490,25 @@ export async function runRetro(
             path: safeProposal.path,
             content: safeProposal.content,
           });
+          const extraPaths: string[] = [];
+          if (config.benchmark.autoCaptureFriction) {
+            const frictionEval = buildFrictionEvalFromProposal(safeProposal, digests, nowIso);
+            if (frictionEval) {
+              const { writtenPath, prunedPaths } = writeAndPruneFrictionEval(
+                config.harnessRepo,
+                frictionEval,
+                config.benchmark.maxFrictionSamples,
+              );
+              extraPaths.push(writtenPath, ...prunedPaths);
+            }
+          }
           const commit = commitProposal(
             config.harnessRepo,
             safeProposal,
             verdict,
             config.proposer.model,
             config.judge.model,
+            { benchmarkSummary, extraPaths },
           );
           if (commit.committed) {
             adopted.push({
@@ -1395,6 +1518,7 @@ export async function runRetro(
               title: safeProposal.title,
               sha: commit.sha,
               reason: verdict.reason,
+              ...(benchmarkSummary ? { benchmarkSummary } : {}),
             });
           } else {
             const reason = "No effective file diff to commit.";

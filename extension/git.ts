@@ -87,19 +87,25 @@ function formatAdoptCommitMessage(
   verdict: JudgeVerdictInput,
   proposerModel: string,
   judgeModel: string,
+  benchmarkSummary?: string,
 ): string {
   const evidenceLines =
     proposal.evidence.length > 0
       ? proposal.evidence.map((e) => `- ${e}`).join("\n")
       : "- (none provided)";
 
-  return [
+  const lines = [
     `retro(${proposal.action}): ${proposal.title}`,
     "",
     `Component: ${proposal.path}`,
     `Action: ${proposal.action}`,
     `Proposer: ${proposerModel}`,
     `Judge: ${judgeModel} (verdict: adopt)`,
+  ];
+  if (benchmarkSummary) {
+    lines.push(`Benchmark: ${benchmarkSummary}`);
+  }
+  lines.push(
     "",
     "Rationale:",
     proposal.rationale.trim(),
@@ -109,7 +115,8 @@ function formatAdoptCommitMessage(
     "",
     "Judge-Notes:",
     verdict.reason.trim(),
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 export function commitProposal(
@@ -118,15 +125,23 @@ export function commitProposal(
   verdict: JudgeVerdictInput,
   proposerModel: string,
   judgeModel: string,
+  options?: { benchmarkSummary?: string; extraPaths?: string[] },
 ): CommitResult {
   ensureGitRepo(harnessRepo);
-  runGit(harnessRepo, ["add", "-A", "--", proposal.path]);
+  const pathsToStage = [proposal.path, ...(options?.extraPaths ?? [])];
+  runGit(harnessRepo, ["add", "-A", "--", ...pathsToStage]);
 
   if (!hasStagedChanges(harnessRepo)) {
     return { committed: false, sha: null, fullSha: null };
   }
 
-  const message = formatAdoptCommitMessage(proposal, verdict, proposerModel, judgeModel);
+  const message = formatAdoptCommitMessage(
+    proposal,
+    verdict,
+    proposerModel,
+    judgeModel,
+    options?.benchmarkSummary,
+  );
   runGit(harnessRepo, ["commit", "-m", message]);
 
   const fullSha = runGit(harnessRepo, ["rev-parse", "HEAD"]).trim();

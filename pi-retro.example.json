@@ -15,7 +15,14 @@
     "apiKeyEnv": "OPENAI_API_KEY"
   },
   "maxProposalsPerRun": 0,
+  "maxSessionsPerRun": 25,
   "maxExcerptChars": 500,
   "maxAgentsMdTokens": 400,
-  "maxHistoryCheckSessions": 10
+  "maxHistoryCheckSessions": 10,
+  "benchmark": {
+    "enabled": true,
+    "maxCasesPerRun": 10,
+    "autoCaptureFriction": true,
+    "maxFrictionSamples": 20
+  }
 }

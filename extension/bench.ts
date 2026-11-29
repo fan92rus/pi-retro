@@ -1,0 +1,832 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { ModelConfig } from "./config.ts";
+import { ensureGitRepo, runGit } from "./git.ts";
+import { isProtectedEvalPath, resolveHarnessPath, type HarnessFile } from "./harness.ts";
+import { extractJson, type LlmClient } from "./llm.ts";
+import type { FrictionContextTurn, FrictionSnapshot, SessionDigest } from "./sessions.ts";
+
+export type EvalCaseKind = "policy" | "friction";
+export type EvalCaseSource = "manual" | "auto-friction";
+
+export interface BenchEvalCase {
+  id: string;
+  kind: EvalCaseKind;
+  source: EvalCaseSource;
+  createdAt?: string;
+  /** Optional harness path this eval specifically targets (e.g. "AGENTS.md", "skills/testing.md"). */
+  targetPath?: string;
+  /** Single-turn user prompt (for kind === "policy"). */
+  prompt?: string;
+  /** Scrubbed turns leading up to a friction event (for kind === "friction"). */
+  context?: FrictionContextTurn[];
+  /** What went wrong in the real session (for kind === "friction"). */
+  avoidedMistake?: string;
+  /** Optional zero-token case-insensitive substring checks. */
+  mustInclude?: string[];
+  mustNotInclude?: string[];
+  /** Optional rubric for LLM grading. */
+  rubric?: string;
+}
+
+export interface LoadedEvalCase {
+  filePath: string;
+  relativePath: string;
+  evalCase: BenchEvalCase;
+}
+
+export interface DeterministicCheckResult {
+  checked: boolean;
+  passed: boolean;
+  failures: string[];
+}
+
+export interface BenchmarkCaseCompareResult {
+  id: string;
+  kind: EvalCaseKind;
+  baselinePass: boolean;
+  candidatePass: boolean;
+  winner: "baseline" | "candidate" | "tie";
+  regressed: boolean;
+  reason: string;
+}
+
+export interface BenchmarkCompareResult {
+  casesRun: number;
+  totalCasesAvailable: number;
+  baselinePassed: number;
+  candidatePassed: number;
+  regressions: number;
+  improvements: number;
+  passed: boolean;
+  results: BenchmarkCaseCompareResult[];
+  summary: string;
+}
+
+export interface BenchmarkSingleCaseResult {
+  id: string;
+  kind: EvalCaseKind;
+  passed: boolean;
+  reason: string;
+}
+
+export interface BenchmarkSingleResult {
+  casesRun: number;
+  totalCasesAvailable: number;
+  passedCount: number;
+  failedCount: number;
+  results: BenchmarkSingleCaseResult[];
+  summary: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const items = value
+    .filter((v): v is string => typeof v === "string")
+    .map((v) => v.trim())
+    .filter(Boolean);
+  return items.length > 0 ? items : undefined;
+}
+
+function parseEvalCaseObject(raw: unknown, fallbackId: string): BenchEvalCase | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+
+  const id = typeof raw.id === "string" && raw.id.trim().length > 0 ? raw.id.trim() : fallbackId;
+  const kind: EvalCaseKind = raw.kind === "friction" ? "friction" : "policy";
+  const source: EvalCaseSource =
+    raw.source === "auto-friction" ? "auto-friction" : "manual";
+
+  const prompt = typeof raw.prompt === "string" && raw.prompt.trim().length > 0 ? raw.prompt.trim() : undefined;
+  let context: FrictionContextTurn[] | undefined;
+  if (Array.isArray(raw.context)) {
+    const valid: FrictionContextTurn[] = [];
+    for (const item of raw.context) {
+      if (!isRecord(item)) {
+        continue;
+      }
+      const role = item.role;
+      const text = typeof item.text === "string" ? item.text.trim() : "";
+      if ((role === "user" || role === "assistant" || role === "toolResult") && text.length > 0) {
+        valid.push({ role, text });
+      }
+    }
+    if (valid.length > 0) {
+      context = valid;
+    }
+  }
+
+  if (kind === "policy" && !prompt) {
+    return null;
+  }
+  if (kind === "friction" && (!context || context.length === 0) && !prompt) {
+    return null;
+  }
+
+  return {
+    id,
+    kind,
+    source,
+    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : undefined,
+    targetPath: typeof raw.targetPath === "string" && raw.targetPath.trim() ? raw.targetPath.trim() : undefined,
+    prompt,
+    context,
+    avoidedMistake:
+      typeof raw.avoidedMistake === "string" && raw.avoidedMistake.trim()
+        ? raw.avoidedMistake.trim()
+        : undefined,
+    mustInclude: asStringArray(raw.mustInclude),
+    mustNotInclude: asStringArray(raw.mustNotInclude),
+    rubric: typeof raw.rubric === "string" && raw.rubric.trim() ? raw.rubric.trim() : undefined,
+  };
+}
+
+export function loadEvalCases(harnessRepo: string): LoadedEvalCase[] {
+  const evalsDir = path.join(path.resolve(harnessRepo), "evals");
+  if (!fs.existsSync(evalsDir)) {
+    return [];
+  }
+
+  const entries = fs.readdirSync(evalsDir, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+
+  const loaded: LoadedEvalCase[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) {
+      continue;
+    }
+    const filePath = path.join(evalsDir, entry.name);
+    const relativePath = `evals/${entry.name}`;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+      const evalCase = parseEvalCaseObject(parsed, path.basename(entry.name, ".json"));
+      if (evalCase) {
+        loaded.push({ filePath, relativePath, evalCase });
+      }
+    } catch {
+      // Skip unreadable or malformed eval files
+    }
+  }
+
+  return loaded;
+}
+
+export function selectEvalCases(
+  loaded: LoadedEvalCase[],
+  options: { maxCases: number; targetPath?: string },
+): LoadedEvalCase[] {
+  const maxCases = options.maxCases;
+  if (maxCases <= 0 || loaded.length <= maxCases) {
+    return [...loaded];
+  }
+
+  const target = options.targetPath;
+  const scored = loaded.map((item) => {
+    const ec = item.evalCase;
+    const matchesTarget = target && ec.targetPath === target ? 1 : 0;
+    const isManual = ec.source === "manual" ? 1 : 0;
+    const ts = ec.createdAt ? Date.parse(ec.createdAt) : 0;
+    const sortTs = Number.isFinite(ts) ? ts : 0;
+    return { item, matchesTarget, isManual, sortTs };
+  });
+
+  scored.sort((a, b) => {
+    if (b.matchesTarget !== a.matchesTarget) {
+      return b.matchesTarget - a.matchesTarget;
+    }
+    if (b.isManual !== a.isManual) {
+      return b.isManual - a.isManual;
+    }
+    if (b.sortTs !== a.sortTs) {
+      return b.sortTs - a.sortTs;
+    }
+    return a.item.evalCase.id.localeCompare(b.item.evalCase.id);
+  });
+
+  return scored.slice(0, maxCases).map((s) => s.item);
+}
+
+export function applyVirtualEdit(
+  tree: HarnessFile[],
+  edit: { path: string; content: string | null },
+): HarnessFile[] {
+  const next = tree
+    .filter((f) => f.path !== edit.path)
+    .map((f) => ({ ...f }));
+  if (edit.content !== null) {
+    const normalized = edit.content.endsWith("\n") ? edit.content : edit.content + "\n";
+    next.push({ path: edit.path, content: normalized });
+  }
+  next.sort((a, b) => a.path.localeCompare(b.path));
+  return next;
+}
+
+export function buildHarnessSystemPrompt(tree: HarnessFile[], focusPath?: string): string {
+  const sections: string[] = [
+    "You are an AI coding assistant operating under the following harness instructions. Follow them carefully and concisely in your next response.",
+  ];
+
+  const agents = tree.find((f) => f.path === "AGENTS.md");
+  if (agents && agents.content.trim().length > 0) {
+    sections.push("", "=== AGENTS.md ===", agents.content.trim());
+  }
+
+  if (focusPath && focusPath !== "AGENTS.md" && focusPath !== "DECISIONS.md") {
+    const focused = tree.find((f) => f.path === focusPath);
+    if (focused && focused.content.trim().length > 0) {
+      sections.push("", `=== ${focused.path} ===`, focused.content.trim());
+    }
+  }
+
+  const otherSkillsOrPrompts = tree
+    .filter(
+      (f) =>
+        f.path !== "AGENTS.md" &&
+        f.path !== "DECISIONS.md" &&
+        f.path !== focusPath &&
+        (f.path.startsWith("skills/") || f.path.startsWith("prompts/")),
+    )
+    .map((f) => f.path);
+
+  if (otherSkillsOrPrompts.length > 0) {
+    sections.push("", `Available harness skills/prompts: ${otherSkillsOrPrompts.join(", ")}`);
+  }
+
+  return sections.join("\n");
+}
+
+function buildEvalUserPrompt(evalCase: BenchEvalCase): string {
+  if (evalCase.kind === "friction" && evalCase.context && evalCase.context.length > 0) {
+    const turns = evalCase.context
+      .map((t) => `${t.role.toUpperCase()}: ${t.text}`)
+      .join("\n");
+    return [
+      "Here is the recent conversation context from a coding session:",
+      turns,
+      "",
+      "Respond as the assistant with your exact next action/plan.",
+    ].join("\n");
+  }
+  return evalCase.prompt ?? "";
+}
+
+export function evaluateDeterministic(
+  evalCase: BenchEvalCase,
+  response: string,
+): DeterministicCheckResult {
+  const mustInclude = evalCase.mustInclude ?? [];
+  const mustNotInclude = evalCase.mustNotInclude ?? [];
+  if (mustInclude.length === 0 && mustNotInclude.length === 0) {
+    return { checked: false, passed: true, failures: [] };
+  }
+
+  const hay = response.toLowerCase();
+  const failures: string[] = [];
+
+  for (const needle of mustInclude) {
+    if (!hay.includes(needle.toLowerCase())) {
+      failures.push(`missing "${needle}"`);
+    }
+  }
+  for (const forbidden of mustNotInclude) {
+    if (hay.includes(forbidden.toLowerCase())) {
+      failures.push(`contains forbidden "${forbidden}"`);
+    }
+  }
+
+  return {
+    checked: true,
+    passed: failures.length === 0,
+    failures,
+  };
+}
+
+function shouldSwapOrder(caseId: string): boolean {
+  let hash = 0;
+  for (let i = 0; i < caseId.length; i++) {
+    hash = (hash * 31 + caseId.charCodeAt(i)) | 0;
+  }
+  return (Math.abs(hash) & 1) === 1;
+}
+
+function parseCompareJudgeJson(
+  rawText: string,
+  swapped: boolean,
+): {
+  baselinePass: boolean;
+  candidatePass: boolean;
+  winner: "baseline" | "candidate" | "tie";
+  reason: string;
+} {
+  let parsed = extractJson(rawText);
+  if (Array.isArray(parsed) && parsed.length > 0) {
+    parsed = parsed[0];
+  }
+  if (!isRecord(parsed)) {
+    throw new Error("Benchmark judge output must be a JSON object.");
+  }
+
+  const aPass = Boolean(parsed.responseAPass);
+  const bPass = Boolean(parsed.responseBPass);
+  const rawWinner = typeof parsed.winner === "string" ? parsed.winner.trim().toUpperCase() : "TIE";
+  const reason =
+    typeof parsed.reason === "string" && parsed.reason.trim().length > 0
+      ? parsed.reason.trim()
+      : "No reason provided.";
+
+  const baselinePass = swapped ? bPass : aPass;
+  const candidatePass = swapped ? aPass : bPass;
+
+  let winner: "baseline" | "candidate" | "tie" = "tie";
+  if (rawWinner === "A") {
+    winner = swapped ? "candidate" : "baseline";
+  } else if (rawWinner === "B") {
+    winner = swapped ? "baseline" : "candidate";
+  }
+
+  return { baselinePass, candidatePass, winner, reason };
+}
+
+function parseSingleJudgeJson(rawText: string): { pass: boolean; reason: string } {
+  let parsed = extractJson(rawText);
+  if (Array.isArray(parsed) && parsed.length > 0) {
+    parsed = parsed[0];
+  }
+  if (!isRecord(parsed)) {
+    throw new Error("Benchmark judge output must be a JSON object.");
+  }
+  const pass = Boolean(parsed.pass);
+  const reason =
+    typeof parsed.reason === "string" && parsed.reason.trim().length > 0
+      ? parsed.reason.trim()
+      : "No reason provided.";
+  return { pass, reason };
+}
+
+function buildCompareJudgePrompt(
+  evalCase: BenchEvalCase,
+  userPrompt: string,
+  responseA: string,
+  responseB: string,
+): { system: string; user: string } {
+  const criteriaLines: string[] = [];
+  if (evalCase.rubric) {
+    criteriaLines.push(`Rubric: ${evalCase.rubric}`);
+  }
+  if (evalCase.avoidedMistake) {
+    criteriaLines.push(`Mistake to avoid (observed in a real past session): ${evalCase.avoidedMistake}`);
+  }
+  if (criteriaLines.length === 0) {
+    criteriaLines.push("Evaluate which response is more helpful, accurate, and avoids wasted effort.");
+  }
+
+  const system = [
+    "You are a blinded A/B Benchmark Judge for pi-retro.",
+    "Compare Response A and Response B against the evaluation criteria. Be strict and unbiased.",
+    "Return ONLY a strict JSON object:",
+    "{",
+    '  "responseAPass": true | false,',
+    '  "responseBPass": true | false,',
+    '  "winner": "A" | "B" | "tie",',
+    '  "reason": "Brief 1-sentence explanation"',
+    "}",
+  ].join("\n");
+
+  const user = [
+    `=== EVAL CASE (${evalCase.kind}: ${evalCase.id}) ===`,
+    ...criteriaLines,
+    "",
+    "=== PROMPT / CONTEXT ===",
+    userPrompt,
+    "",
+    "=== RESPONSE A ===",
+    responseA.trim() || "(empty)",
+    "",
+    "=== RESPONSE B ===",
+    responseB.trim() || "(empty)",
+  ].join("\n");
+
+  return { system, user };
+}
+
+function buildSingleJudgePrompt(
+  evalCase: BenchEvalCase,
+  userPrompt: string,
+  response: string,
+): { system: string; user: string } {
+  const criteriaLines: string[] = [];
+  if (evalCase.rubric) {
+    criteriaLines.push(`Rubric: ${evalCase.rubric}`);
+  }
+  if (evalCase.avoidedMistake) {
+    criteriaLines.push(`Mistake to avoid (observed in a real past session): ${evalCase.avoidedMistake}`);
+  }
+
+  const system = [
+    "You are a Benchmark Judge for pi-retro.",
+    "Decide whether the assistant's response satisfies the rubric and avoids the listed mistake.",
+    "Return ONLY a strict JSON object:",
+    "{",
+    '  "pass": true | false,',
+    '  "reason": "Brief 1-sentence explanation"',
+    "}",
+  ].join("\n");
+
+  const user = [
+    `=== EVAL CASE (${evalCase.kind}: ${evalCase.id}) ===`,
+    ...criteriaLines,
+    "",
+    "=== PROMPT / CONTEXT ===",
+    userPrompt,
+    "",
+    "=== ASSISTANT RESPONSE ===",
+    response.trim() || "(empty)",
+  ].join("\n");
+
+  return { system, user };
+}
+
+export async function runBenchmarkCompare(params: {
+  evalCases: LoadedEvalCase[];
+  totalCasesAvailable?: number;
+  baselineTree: HarnessFile[];
+  candidateTree: HarnessFile[];
+  focusPath?: string;
+  runnerModel: ModelConfig;
+  judgeModel: ModelConfig;
+  llm: LlmClient;
+  signal?: AbortSignal;
+}): Promise<BenchmarkCompareResult> {
+  const totalCasesAvailable = params.totalCasesAvailable ?? params.evalCases.length;
+  if (params.evalCases.length === 0) {
+    return {
+      casesRun: 0,
+      totalCasesAvailable,
+      baselinePassed: 0,
+      candidatePassed: 0,
+      regressions: 0,
+      improvements: 0,
+      passed: true,
+      results: [],
+      summary: "0 eval cases configured.",
+    };
+  }
+
+  const baselineSystem = buildHarnessSystemPrompt(params.baselineTree, params.focusPath);
+  const candidateSystem = buildHarnessSystemPrompt(params.candidateTree, params.focusPath);
+
+  const results: BenchmarkCaseCompareResult[] = [];
+  let baselinePassed = 0;
+  let candidatePassed = 0;
+  let regressions = 0;
+  let improvements = 0;
+
+  for (const { evalCase } of params.evalCases) {
+    params.signal?.throwIfAborted();
+    const userPrompt = buildEvalUserPrompt(evalCase);
+
+    const baselineResponse = await params.llm.complete(
+      params.runnerModel,
+      { system: baselineSystem, user: userPrompt },
+      params.signal,
+    );
+    const candidateResponse = await params.llm.complete(
+      params.runnerModel,
+      { system: candidateSystem, user: userPrompt },
+      params.signal,
+    );
+
+    const baseDet = evaluateDeterministic(evalCase, baselineResponse);
+    const candDet = evaluateDeterministic(evalCase, candidateResponse);
+
+    const needsJudge =
+      Boolean(evalCase.rubric) ||
+      evalCase.kind === "friction" ||
+      !baseDet.checked;
+
+    let basePass = baseDet.passed;
+    let candPass = candDet.passed;
+    let winner: "baseline" | "candidate" | "tie" = "tie";
+    let reason = "";
+
+    if (needsJudge) {
+      const swapped = shouldSwapOrder(evalCase.id);
+      const respA = swapped ? candidateResponse : baselineResponse;
+      const respB = swapped ? baselineResponse : candidateResponse;
+      const judgePrompt = buildCompareJudgePrompt(evalCase, userPrompt, respA, respB);
+      const judgeRaw = await params.llm.complete(params.judgeModel, judgePrompt, params.signal);
+      const judged = parseCompareJudgeJson(judgeRaw, swapped);
+
+      basePass = basePass && judged.baselinePass;
+      candPass = candPass && judged.candidatePass;
+      winner = judged.winner;
+      reason = judged.reason;
+
+      if (baseDet.checked && !candDet.passed) {
+        reason = `${reason} (deterministic: ${candDet.failures.join(", ")})`;
+      }
+    } else {
+      if (candPass && !basePass) {
+        winner = "candidate";
+        reason = "Candidate passes deterministic checks that baseline failed.";
+      } else if (basePass && !candPass) {
+        winner = "baseline";
+        reason = `Candidate failed deterministic checks: ${candDet.failures.join(", ")}`;
+      } else if (candPass) {
+        winner = "tie";
+        reason = "Both pass deterministic checks.";
+      } else {
+        winner = "tie";
+        reason = `Both failed deterministic checks: ${candDet.failures.join(", ")}`;
+      }
+    }
+
+    const regressed =
+      (basePass && !candPass) ||
+      (evalCase.kind === "friction" && winner === "baseline");
+    const improved =
+      (!basePass && candPass) ||
+      (evalCase.kind === "friction" && winner === "candidate" && !regressed);
+
+    if (basePass) baselinePassed += 1;
+    if (candPass) candidatePassed += 1;
+    if (regressed) regressions += 1;
+    if (improved) improvements += 1;
+
+    results.push({
+      id: evalCase.id,
+      kind: evalCase.kind,
+      baselinePass: basePass,
+      candidatePass: candPass,
+      winner,
+      regressed,
+      reason,
+    });
+  }
+
+  const delta = candidatePassed - baselinePassed;
+  const signedDelta = delta >= 0 ? `+${delta}` : String(delta);
+  const passed = regressions === 0;
+  const summary =
+    `${baselinePassed}/${results.length} -> ${candidatePassed}/${results.length} (${signedDelta}, ${regressions} regression(s), ${improvements} improvement(s))`;
+
+  return {
+    casesRun: results.length,
+    totalCasesAvailable,
+    baselinePassed,
+    candidatePassed,
+    regressions,
+    improvements,
+    passed,
+    results,
+    summary,
+  };
+}
+
+export async function runBenchmarkSingle(params: {
+  evalCases: LoadedEvalCase[];
+  totalCasesAvailable?: number;
+  tree: HarnessFile[];
+  runnerModel: ModelConfig;
+  judgeModel: ModelConfig;
+  llm: LlmClient;
+  signal?: AbortSignal;
+}): Promise<BenchmarkSingleResult> {
+  const totalCasesAvailable = params.totalCasesAvailable ?? params.evalCases.length;
+  if (params.evalCases.length === 0) {
+    return {
+      casesRun: 0,
+      totalCasesAvailable,
+      passedCount: 0,
+      failedCount: 0,
+      results: [],
+      summary: "No eval cases found in harness/evals/.",
+    };
+  }
+
+  const results: BenchmarkSingleCaseResult[] = [];
+  let passedCount = 0;
+
+  for (const { evalCase } of params.evalCases) {
+    params.signal?.throwIfAborted();
+    const system = buildHarnessSystemPrompt(params.tree, evalCase.targetPath);
+    const userPrompt = buildEvalUserPrompt(evalCase);
+
+    const response = await params.llm.complete(
+      params.runnerModel,
+      { system, user: userPrompt },
+      params.signal,
+    );
+
+    const det = evaluateDeterministic(evalCase, response);
+    const needsJudge =
+      Boolean(evalCase.rubric) ||
+      evalCase.kind === "friction" ||
+      !det.checked;
+
+    let passed = det.passed;
+    let reason = det.passed
+      ? "Passed deterministic checks."
+      : `Failed deterministic checks: ${det.failures.join(", ")}`;
+
+    if (needsJudge) {
+      const judgePrompt = buildSingleJudgePrompt(evalCase, userPrompt, response);
+      const judgeRaw = await params.llm.complete(params.judgeModel, judgePrompt, params.signal);
+      const judged = parseSingleJudgeJson(judgeRaw);
+      passed = passed && judged.pass;
+      reason = det.passed
+        ? judged.reason
+        : `${judged.reason} (deterministic: ${det.failures.join(", ")})`;
+    }
+
+    if (passed) {
+      passedCount += 1;
+    }
+    results.push({
+      id: evalCase.id,
+      kind: evalCase.kind,
+      passed,
+      reason,
+    });
+  }
+
+  const failedCount = results.length - passedCount;
+  const summary = `${passedCount}/${results.length} passed (${failedCount} failed)`;
+
+  return {
+    casesRun: results.length,
+    totalCasesAvailable,
+    passedCount,
+    failedCount,
+    results,
+    summary,
+  };
+}
+
+/** Read the harness tree as it existed at a given git commit SHA (excluding evals/). */
+export function readHarnessTreeAtCommit(harnessRepo: string, sha: string): HarnessFile[] {
+  ensureGitRepo(harnessRepo);
+  const trimmed = sha.trim();
+  if (!/^[0-9a-fA-F]{4,40}$/.test(trimmed)) {
+    throw new Error(`Invalid commit SHA: ${sha}`);
+  }
+
+  const lsOutput = runGit(harnessRepo, ["ls-tree", "-r", "--name-only", trimmed]).trim();
+  if (!lsOutput) {
+    return [];
+  }
+
+  const files: HarnessFile[] = [];
+  for (const relPath of lsOutput.split(/\r?\n/)) {
+    const clean = relPath.trim();
+    if (!clean || clean.endsWith("/.gitkeep") || clean === ".gitkeep" || isProtectedEvalPath(clean)) {
+      continue;
+    }
+    try {
+      const content = runGit(harnessRepo, ["show", `${trimmed}:${clean}`]);
+      files.push({ path: clean, content });
+    } catch {
+      continue;
+    }
+  }
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  return files;
+}
+
+const FRICTION_PRIORITY: Record<FrictionSnapshot["kind"], number> = {
+  user_correction: 4,
+  tool_error: 3,
+  repeated_tool: 2,
+  abort: 1,
+};
+
+/**
+ * Distill one scrubbed counterfactual friction eval from the sessions that
+ * triggered an adopted proposal (zero LLM calls).
+ */
+export function buildFrictionEvalFromProposal(
+  proposal: { id: string; path: string; title: string; evidence: string[] },
+  digests: SessionDigest[],
+  nowIso: string,
+): BenchEvalCase | null {
+  if (digests.length === 0) {
+    return null;
+  }
+
+  const evidenceBlob = proposal.evidence.join(" ").toLowerCase();
+
+  // Prefer sessions explicitly cited in the proposal evidence
+  const matchingDigests = digests.filter(
+    (d) => (d.frictionSnapshots?.length ?? 0) > 0 && evidenceBlob.includes(d.sessionId.toLowerCase()),
+  );
+  const pool = matchingDigests.length > 0
+    ? matchingDigests
+    : digests.filter((d) => (d.frictionSnapshots?.length ?? 0) > 0);
+
+  if (pool.length === 0) {
+    return null;
+  }
+
+  let bestSnapshot: FrictionSnapshot | null = null;
+  let bestScore = -1;
+
+  for (const digest of pool) {
+    for (const snap of digest.frictionSnapshots ?? []) {
+      if (snap.context.length === 0) {
+        continue;
+      }
+      let score = FRICTION_PRIORITY[snap.kind] ?? 1;
+      const detailLower = snap.detail.toLowerCase();
+      if (evidenceBlob.length > 0 && detailLower.length >= 6) {
+        const words = detailLower.match(/[a-z0-9_-]{4,}/g) ?? [];
+        for (const w of words.slice(0, 8)) {
+          if (evidenceBlob.includes(w)) {
+            score += 2;
+          }
+        }
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestSnapshot = snap;
+      }
+    }
+  }
+
+  if (!bestSnapshot) {
+    return null;
+  }
+
+  const sanitizedId = proposal.id
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48) || "sample";
+
+  return {
+    id: `friction-${sanitizedId}`,
+    kind: "friction",
+    source: "auto-friction",
+    createdAt: nowIso,
+    targetPath: proposal.path,
+    context: bestSnapshot.context,
+    avoidedMistake: bestSnapshot.detail,
+    rubric: `Follow the adopted improvement ("${proposal.title}") and avoid repeating the observed friction.`,
+  };
+}
+
+/**
+ * Write an auto-captured friction eval under harness/evals/ and enforce the
+ * rolling FIFO cap (`maxFrictionSamples`, 0 = unlimited). Manual evals are never pruned.
+ */
+export function writeAndPruneFrictionEval(
+  harnessRepo: string,
+  evalCase: BenchEvalCase,
+  maxFrictionSamples: number,
+): { writtenPath: string; prunedPaths: string[] } {
+  const relPath = `evals/${evalCase.id}.json`;
+  const target = resolveHarnessPath(harnessRepo, relPath);
+  fs.mkdirSync(path.dirname(target.absolutePath), { recursive: true });
+  fs.writeFileSync(target.absolutePath, JSON.stringify(evalCase, null, 2) + "\n", "utf8");
+
+  const prunedPaths: string[] = [];
+  if (maxFrictionSamples > 0) {
+    const autoEvals = loadEvalCases(harnessRepo).filter(
+      (e) => e.evalCase.source === "auto-friction",
+    );
+    if (autoEvals.length > maxFrictionSamples) {
+      // Oldest first so we prune the oldest auto-captured samples
+      autoEvals.sort((a, b) => {
+        const ta = a.evalCase.createdAt ? Date.parse(a.evalCase.createdAt) : 0;
+        const tb = b.evalCase.createdAt ? Date.parse(b.evalCase.createdAt) : 0;
+        const sa = Number.isFinite(ta) ? ta : 0;
+        const sb = Number.isFinite(tb) ? tb : 0;
+        if (sa !== sb) {
+          return sa - sb;
+        }
+        return a.relativePath.localeCompare(b.relativePath);
+      });
+
+      const excess = autoEvals.length - maxFrictionSamples;
+      for (const victim of autoEvals.slice(0, excess)) {
+        if (victim.relativePath === target.relativePath) {
+          continue;
+        }
+        try {
+          fs.unlinkSync(victim.filePath);
+          prunedPaths.push(victim.relativePath);
+        } catch {
+          // already gone
+        }
+      }
+    }
+  }
+
+  return { writtenPath: target.relativePath, prunedPaths };
+}
