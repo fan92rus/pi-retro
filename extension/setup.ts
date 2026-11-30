@@ -2,7 +2,10 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { DEFAULT_HARNESS_REPO, expandHome, type LlmProvider, type ModelConfig } from "./config.ts";
+
+const TEMPLATE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "harness-template");
 
 export { DEFAULT_HARNESS_REPO };
 
@@ -125,6 +128,14 @@ Both the Proposer and Judge read this file alongside the full git history to avo
 re-introducing rejected or reverted ideas without new evidence addressing the original failure reason.
 `;
 
+function readStarterTemplate(relPath: string, fallback: string): string {
+  const candidate = path.join(TEMPLATE_DIR, relPath);
+  if (fs.existsSync(candidate)) {
+    return fs.readFileSync(candidate, "utf8");
+  }
+  return fallback;
+}
+
 function hasGitConfig(cwd: string, key: string): boolean {
   try {
     const out = execFileSync("git", ["config", "--get", key], {
@@ -155,11 +166,11 @@ export function setupHarnessRepo(
 
     const agentsPath = path.join(targetDir, "AGENTS.md");
     if (!fs.existsSync(agentsPath)) {
-      fs.writeFileSync(agentsPath, STARTER_AGENTS_MD, "utf8");
+      fs.writeFileSync(agentsPath, readStarterTemplate("AGENTS.md", STARTER_AGENTS_MD), "utf8");
     }
     const decisionsPath = path.join(targetDir, "DECISIONS.md");
     if (!fs.existsSync(decisionsPath)) {
-      fs.writeFileSync(decisionsPath, STARTER_DECISIONS_MD, "utf8");
+      fs.writeFileSync(decisionsPath, readStarterTemplate("DECISIONS.md", STARTER_DECISIONS_MD), "utf8");
     }
     const skillsKeep = path.join(targetDir, "skills", ".gitkeep");
     if (!fs.existsSync(skillsKeep)) {

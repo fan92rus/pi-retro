@@ -11,6 +11,8 @@ export interface HarnessHistory {
 }
 
 const RECENT_FULL_DIFF_COUNT = 10;
+const COMMIT_SEP = "\x1e";
+const FIELD_SEP = "\x1f";
 
 interface CommitSummary {
   hash: string;
@@ -20,36 +22,54 @@ interface CommitSummary {
   isRevert: boolean;
 }
 
+/**
+ * Parse all commit headers, bodies, and `--stat` summaries in a single `git log`
+ * invocation (avoiding O(N) `git show` subprocesses on large histories).
+ */
 function parseCommitSummaries(harnessRepo: string): CommitSummary[] {
-  const hashesRaw = runGit(harnessRepo, ["rev-list", "--reverse", "HEAD"]).trim();
-  if (!hashesRaw) {
+  const raw = runGit(harnessRepo, [
+    "log",
+    "--reverse",
+    "--stat",
+    `--format=${COMMIT_SEP}%H${FIELD_SEP}%aI${FIELD_SEP}%B${FIELD_SEP}`,
+  ]);
+  if (!raw.trim()) {
     return [];
   }
-  const hashes = hashesRaw.split(/\r?\n/).filter(Boolean);
-  const commits: CommitSummary[] = [];
 
-  for (const hash of hashes) {
-    const statBlock = runGit(harnessRepo, [
-      "show",
-      "--stat",
-      "--format==== COMMIT %H %aI ===%n%B",
-      hash,
-    ]).trimEnd();
-    const body = runGit(harnessRepo, ["show", "-s", "--format=%B", hash]);
-    const date = runGit(harnessRepo, ["show", "-s", "--format=%aI", hash]).trim();
+  const commits: CommitSummary[] = [];
+  for (const chunk of raw.split(COMMIT_SEP)) {
+    if (!chunk.trim()) {
+      continue;
+    }
+    const parts = chunk.split(FIELD_SEP);
+    if (parts.length < 3) {
+      continue;
+    }
+    const hash = parts[0]!.trim();
+    const date = parts[1]!.trim();
+    const body = parts[2]!;
+    const statPart = parts.slice(3).join(FIELD_SEP);
+    const statBlock = `=== COMMIT ${hash} ${date} ===\n${body}${statPart}`.trimEnd();
     const isRevert =
       /^Revert\s/m.test(body) || /This reverts commit\s+[0-9a-f]{7,40}/i.test(body);
 
-    commits.push({
-      hash,
-      date,
-      body,
-      statBlock,
-      isRevert,
-    });
+    commits.push({ hash, date, body, statBlock, isRevert });
   }
 
   return commits;
+}
+
+function indexFullDiffBlocks(fullLog: string): Map<string, string> {
+  const byHash = new Map<string, string>();
+  const blocks = fullLog.split(/(?=^=== COMMIT [0-9a-f]{40} )/m);
+  for (const block of blocks) {
+    const match = block.match(/^=== COMMIT ([0-9a-f]{40}) /);
+    if (match?.[1]) {
+      byHash.set(match[1], block.trimEnd());
+    }
+  }
+  return byHash;
 }
 
 export function loadHarnessHistory(
@@ -106,6 +126,7 @@ export function loadHarnessHistory(
 
   // Budget exceeded: keep ALL commit headers/rationales/stats + full diffs for recent & reverted commits.
   const summaries = parseCommitSummaries(harnessRepo);
+  const fullDiffsByHash = indexFullDiffBlocks(fullLog);
   const recentStartIndex = Math.max(0, summaries.length - RECENT_FULL_DIFF_COUNT);
 
   const sections: string[] = [
@@ -115,14 +136,7 @@ export function loadHarnessHistory(
   for (let i = 0; i < summaries.length; i++) {
     const commit = summaries[i]!;
     if (i >= recentStartIndex || commit.isRevert) {
-      const withDiff = runGit(harnessRepo, [
-        "show",
-        "-p",
-        "--stat",
-        "--format==== COMMIT %H %aI ===%n%B",
-        commit.hash,
-      ]).trimEnd();
-      sections.push(withDiff);
+      sections.push(fullDiffsByHash.get(commit.hash) ?? commit.statBlock);
     } else {
       sections.push(commit.statBlock);
     }

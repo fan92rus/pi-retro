@@ -118,9 +118,9 @@ For each issue the Proposer returns a single strict JSON object — the full pro
 
 Allowed `action` values: `"add"`, `"update"`, `"expand"`, `"shrink"`.
 
-### Judge (Model B ≠ Model A) Output Schema
+### Judge (Model B) Output Schema
 
-Each proposal is evaluated independently by the Judge against five criteria: session evidence, harness quality, full git history + `DECISIONS.md` (anti-oscillation), scope safety, and **token economy & ROI**:
+Each proposal is evaluated independently by the Judge (which may be a different model or an independent, stateless call of the same model) against five criteria: session evidence, harness quality, full git history + `DECISIONS.md` (anti-oscillation), scope safety, and **token economy & ROI**:
 
 - **Always-on vs. on-demand awareness**: `AGENTS.md` is loaded on every `pi` turn (capped by `maxAgentsMdTokens`, default `400` est. tokens — shrinking an over-budget `AGENTS.md` is always allowed), while `skills/` and `prompts/` are loaded on demand with ~0 idle token cost.
 - **Generous future-savings framing**: Every avoided user correction or tool-error retry saves ~8–10k tokens of a full `pi` round-trip, so terse high-leverage rules pay for themselves quickly while verbose prose does not.
@@ -184,3 +184,33 @@ retro(reject): record rejected proposal <id>
 ```
 
 Because each adopted change is a single atomic commit, rolling back is always a single `/retro revert <sha>` command.
+
+---
+
+## Stage 5: Real-Harness Batch Benchmark Gate & Counterfactual Friction Evals
+
+Implemented in `extension/bench.ts`.
+
+Judge-adopted proposals are staged in memory during the proposal loop (so subsequent proposals in the same run see earlier staged edits). At the end of `/retro`, when `benchmark.enabled` is `true` and `harness/evals/*.json` cases exist, **one** A/B benchmark compares the full baseline harness (`HEAD`) against the full candidate harness (all staged proposals applied together):
+- **Real headless `pi` execution (`createPiCliRunner`)**: Materializes each harness tree (`AGENTS.md`, `skills/`, `prompts/`, `extensions/`, helper scripts) into an isolated temp `PI_CODING_AGENT_DIR` (with `auth.json` / `models.json` / `settings.json` copied from the user's agent dir) and runs `pi --no-session -p <prompt>` inside a fresh ephemeral temp workspace with full tools enabled.
+- **Deterministic checks** (`mustInclude` / `mustNotInclude`) run with zero extra LLM calls.
+- **Blinded A/B judging** compares baseline vs. candidate responses using deterministic order-swapping (`shouldSwapOrder`) to reduce position bias.
+- **Whole-batch regression gating**: Any regression rejects the whole staged batch (nothing committed) and logs the failure to `DECISIONS.md`; benchmark/CLI errors fail closed (skip). When the batch passes, each proposal is committed individually as an atomic commit with a `Benchmark:` trailer.
+- **Auto-captured friction evals**: When `benchmark.autoCaptureFriction` is enabled, adopted proposals distill a scrubbed counterfactual eval case into `harness/evals/` (protected from proposal edits) with FIFO pruning capped by `maxFrictionSamples`.
+
+---
+
+## Module Map (`extension/`)
+
+- `index.ts` — Extension registration, `/retro` subcommand dispatch, setup wizard, and `pi_retro_configure` tool.
+- `pi-types.ts` — Structural `pi` host interfaces and request-time `createPiAuthResolver`.
+- `ui.ts` — TUI transcript renderers, status formatting, and input helpers.
+- `retro.ts` — Main improvement loop orchestrator (`runRetro`) and run summary formatting.
+- `prompts.ts` — Issue Spotter, Proposer, and Judge prompt builders and schema parsers.
+- `roi.ts` — Token estimation and bounded historical-savings ROI briefs.
+- `checkpoint.ts` — Atomic mid-run checkpoint persistence for abort/resume.
+- `bench.ts` — Eval loading, blinded A/B benchmarking, and auto-captured friction evals.
+- `llm.ts` / `json-extract.ts` — OpenAI-compatible & Anthropic HTTP/SSE client and resilient JSON extraction/repair.
+- `sessions.ts` / `scrub.ts` — Pi v3 active-branch JSONL parsing, friction extraction, and secret scrubbing.
+- `harness.ts` / `git.ts` / `history.ts` — Safe harness path resolution, atomic commits/reverts/rollback, and budgeted git history loading.
+- `config.ts` / `setup.ts` / `utils.ts` — Config validation, atomic state persistence, harness initialization, and shared helpers.

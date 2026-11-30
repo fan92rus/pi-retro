@@ -1,10 +1,37 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import type { ModelConfig } from "./config.ts";
+import {
+  DEFAULT_BENCHMARK_PI_COMMAND,
+  DEFAULT_BENCHMARK_TIMEOUT_MS,
+  type ModelConfig,
+} from "./config.ts";
 import { ensureGitRepo, runGit } from "./git.ts";
 import { isProtectedEvalPath, resolveHarnessPath, type HarnessFile } from "./harness.ts";
 import { extractJson, type LlmClient } from "./llm.ts";
+import { scrubSecrets } from "./scrub.ts";
 import type { FrictionContextTurn, FrictionSnapshot, SessionDigest } from "./sessions.ts";
+import { assertValidSha, isRecord } from "./utils.ts";
+
+export interface HarnessRunRequest {
+  tree: HarnessFile[];
+  prompt: string;
+  evalCase: BenchEvalCase;
+  signal?: AbortSignal;
+}
+
+export interface HarnessRunner {
+  run(request: HarnessRunRequest): Promise<string>;
+}
+
+export interface PiCliRunnerOptions {
+  piCommand?: string;
+  timeoutMs?: number;
+  model?: ModelConfig;
+  /** Override source pi agent dir for auth.json / models.json / settings.json (defaults to PI_CODING_AGENT_DIR or ~/.pi/agent). */
+  sourceAgentDir?: string;
+}
 
 export type EvalCaseKind = "policy" | "friction";
 export type EvalCaseSource = "manual" | "auto-friction";
@@ -77,10 +104,6 @@ export interface BenchmarkSingleResult {
   failedCount: number;
   results: BenchmarkSingleCaseResult[];
   summary: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function asStringArray(value: unknown): string[] | undefined {
@@ -180,17 +203,24 @@ export function loadEvalCases(harnessRepo: string): LoadedEvalCase[] {
 
 export function selectEvalCases(
   loaded: LoadedEvalCase[],
-  options: { maxCases: number; targetPath?: string },
+  options: { maxCases: number; targetPath?: string; targetPaths?: string[] },
 ): LoadedEvalCase[] {
   const maxCases = options.maxCases;
   if (maxCases <= 0 || loaded.length <= maxCases) {
     return [...loaded];
   }
 
-  const target = options.targetPath;
+  const targetSet = new Set<string>();
+  if (options.targetPath) {
+    targetSet.add(options.targetPath);
+  }
+  for (const p of options.targetPaths ?? []) {
+    targetSet.add(p);
+  }
+
   const scored = loaded.map((item) => {
     const ec = item.evalCase;
-    const matchesTarget = target && ec.targetPath === target ? 1 : 0;
+    const matchesTarget = ec.targetPath && targetSet.has(ec.targetPath) ? 1 : 0;
     const isManual = ec.source === "manual" ? 1 : 0;
     const ts = ec.createdAt ? Date.parse(ec.createdAt) : 0;
     const sortTs = Number.isFinite(ts) ? ts : 0;
@@ -453,13 +483,142 @@ function buildSingleJudgePrompt(
   return { system, user };
 }
 
+const AGENT_AUTH_FILES = ["auth.json", "models.json", "settings.json"] as const;
+
+/**
+ * Materialize a harness tree into an ephemeral isolated `PI_CODING_AGENT_DIR`.
+ * Copies user auth/model/settings files (never sessions or pi-retro itself) and
+ * writes all runtime harness files (AGENTS.md, skills/, prompts/, extensions/, scripts).
+ */
+export function materializeHarnessAgentDir(
+  tree: HarnessFile[],
+  sourceAgentDir?: string,
+): string {
+  const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-retro-bench-agent-"));
+  const resolvedSource =
+    sourceAgentDir ??
+    process.env.PI_CODING_AGENT_DIR ??
+    path.join(os.homedir(), ".pi", "agent");
+
+  for (const filename of AGENT_AUTH_FILES) {
+    const src = path.join(resolvedSource, filename);
+    if (fs.existsSync(src)) {
+      try {
+        fs.copyFileSync(src, path.join(agentDir, filename));
+      } catch {
+        // ignore unreadable optional config file
+      }
+    }
+  }
+
+  for (const file of tree) {
+    if (file.path === "DECISIONS.md" || isProtectedEvalPath(file.path)) {
+      continue;
+    }
+    const target = resolveHarnessPath(agentDir, file.path);
+    fs.mkdirSync(path.dirname(target.absolutePath), { recursive: true });
+    fs.writeFileSync(target.absolutePath, file.content, "utf8");
+    if (file.content.startsWith("#!")) {
+      fs.chmodSync(target.absolutePath, 0o755);
+    }
+  }
+
+  return agentDir;
+}
+
+function execPiAsync(
+  piCommand: string,
+  args: string[],
+  options: {
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    signal: AbortSignal;
+  },
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      piCommand,
+      args,
+      {
+        cwd: options.cwd,
+        env: options.env,
+        signal: options.signal,
+        encoding: "utf8",
+        maxBuffer: 10 * 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = stderr?.trim() || err.message;
+          reject(
+            new Error(
+              `pi benchmark execution failed (${piCommand}): ${scrubSecrets(detail.slice(0, 400))}`,
+            ),
+          );
+          return;
+        }
+        resolve({ stdout: stdout ?? "", stderr: stderr ?? "" });
+      },
+    );
+  });
+}
+
+/**
+ * Runs real headless `pi` (`pi --no-session -p <prompt>`) in an ephemeral temp
+ * workspace with full tools enabled and an isolated `PI_CODING_AGENT_DIR`
+ * materialized from the harness tree.
+ */
+export function createPiCliRunner(options: PiCliRunnerOptions = {}): HarnessRunner {
+  const piCommand = options.piCommand ?? DEFAULT_BENCHMARK_PI_COMMAND;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_BENCHMARK_TIMEOUT_MS;
+
+  return {
+    async run(request: HarnessRunRequest): Promise<string> {
+      request.signal?.throwIfAborted();
+      const agentDir = materializeHarnessAgentDir(request.tree, options.sourceAgentDir);
+      const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-retro-bench-ws-"));
+
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const signal = request.signal
+        ? AbortSignal.any([timeoutSignal, request.signal])
+        : timeoutSignal;
+
+      const args: string[] = ["--no-session"];
+      if (options.model?.piProvider) {
+        args.push("--provider", options.model.piProvider);
+      }
+      if (options.model?.model) {
+        args.push("--model", options.model.model);
+      }
+      args.push("-p", request.prompt);
+
+      try {
+        const { stdout } = await execPiAsync(piCommand, args, {
+          cwd: workspaceDir,
+          env: {
+            ...process.env,
+            PI_CODING_AGENT_DIR: agentDir,
+            PI_RETRO_HARNESS_DIR: agentDir,
+          },
+          signal,
+        });
+        return stdout.trim();
+      } finally {
+        fs.rmSync(workspaceDir, { recursive: true, force: true });
+        fs.rmSync(agentDir, { recursive: true, force: true });
+      }
+    },
+  };
+}
+
 export async function runBenchmarkCompare(params: {
   evalCases: LoadedEvalCase[];
   totalCasesAvailable?: number;
   baselineTree: HarnessFile[];
   candidateTree: HarnessFile[];
-  focusPath?: string;
-  runnerModel: ModelConfig;
+  runner?: HarnessRunner;
+  runnerModel?: ModelConfig;
+  piCommand?: string;
+  timeoutMs?: number;
   judgeModel: ModelConfig;
   llm: LlmClient;
   signal?: AbortSignal;
@@ -479,8 +638,13 @@ export async function runBenchmarkCompare(params: {
     };
   }
 
-  const baselineSystem = buildHarnessSystemPrompt(params.baselineTree, params.focusPath);
-  const candidateSystem = buildHarnessSystemPrompt(params.candidateTree, params.focusPath);
+  const runner =
+    params.runner ??
+    createPiCliRunner({
+      piCommand: params.piCommand,
+      timeoutMs: params.timeoutMs,
+      model: params.runnerModel,
+    });
 
   const results: BenchmarkCaseCompareResult[] = [];
   let baselinePassed = 0;
@@ -492,16 +656,18 @@ export async function runBenchmarkCompare(params: {
     params.signal?.throwIfAborted();
     const userPrompt = buildEvalUserPrompt(evalCase);
 
-    const baselineResponse = await params.llm.complete(
-      params.runnerModel,
-      { system: baselineSystem, user: userPrompt },
-      params.signal,
-    );
-    const candidateResponse = await params.llm.complete(
-      params.runnerModel,
-      { system: candidateSystem, user: userPrompt },
-      params.signal,
-    );
+    const baselineResponse = await runner.run({
+      tree: params.baselineTree,
+      prompt: userPrompt,
+      evalCase,
+      signal: params.signal,
+    });
+    const candidateResponse = await runner.run({
+      tree: params.candidateTree,
+      prompt: userPrompt,
+      evalCase,
+      signal: params.signal,
+    });
 
     const baseDet = evaluateDeterministic(evalCase, baselineResponse);
     const candDet = evaluateDeterministic(evalCase, candidateResponse);
@@ -594,7 +760,10 @@ export async function runBenchmarkSingle(params: {
   evalCases: LoadedEvalCase[];
   totalCasesAvailable?: number;
   tree: HarnessFile[];
-  runnerModel: ModelConfig;
+  runner?: HarnessRunner;
+  runnerModel?: ModelConfig;
+  piCommand?: string;
+  timeoutMs?: number;
   judgeModel: ModelConfig;
   llm: LlmClient;
   signal?: AbortSignal;
@@ -611,19 +780,27 @@ export async function runBenchmarkSingle(params: {
     };
   }
 
+  const runner =
+    params.runner ??
+    createPiCliRunner({
+      piCommand: params.piCommand,
+      timeoutMs: params.timeoutMs,
+      model: params.runnerModel,
+    });
+
   const results: BenchmarkSingleCaseResult[] = [];
   let passedCount = 0;
 
   for (const { evalCase } of params.evalCases) {
     params.signal?.throwIfAborted();
-    const system = buildHarnessSystemPrompt(params.tree, evalCase.targetPath);
     const userPrompt = buildEvalUserPrompt(evalCase);
 
-    const response = await params.llm.complete(
-      params.runnerModel,
-      { system, user: userPrompt },
-      params.signal,
-    );
+    const response = await runner.run({
+      tree: params.tree,
+      prompt: userPrompt,
+      evalCase,
+      signal: params.signal,
+    });
 
     const det = evaluateDeterministic(evalCase, response);
     const needsJudge =
@@ -673,10 +850,7 @@ export async function runBenchmarkSingle(params: {
 /** Read the harness tree as it existed at a given git commit SHA (excluding evals/). */
 export function readHarnessTreeAtCommit(harnessRepo: string, sha: string): HarnessFile[] {
   ensureGitRepo(harnessRepo);
-  const trimmed = sha.trim();
-  if (!/^[0-9a-fA-F]{4,40}$/.test(trimmed)) {
-    throw new Error(`Invalid commit SHA: ${sha}`);
-  }
+  const trimmed = assertValidSha(sha);
 
   const lsOutput = runGit(harnessRepo, ["ls-tree", "-r", "--name-only", trimmed]).trim();
   if (!lsOutput) {

@@ -271,11 +271,11 @@ test("runRetro end-to-end: adopts valid proposal, logs rejection, blocks unsafe 
     assert.equal(result.skipped.length, 1);
     assert.ok(result.skipped[0]?.reason.includes("Unsafe path"));
 
-    // Verify atomic commits: init + adopt + reject = 3 commits
+    // Verify atomic commits: init + reject + adopt (staged adopted proposals commit after end-of-run bench) = 3 commits
     const commits = getRecentCommits(fx.harnessRepo, 10);
     assert.equal(commits.length, 3);
-    assert.ok(commits[0]?.subject.startsWith("retro(reject): record rejected proposal bloated-rule"));
-    assert.ok(commits[1]?.subject === "retro(update): Run targeted tests before full suite");
+    assert.ok(commits[0]?.subject === "retro(update): Run targeted tests before full suite");
+    assert.ok(commits[1]?.subject.startsWith("retro(reject): record rejected proposal bloated-rule"));
 
     // Verify AGENTS.md updated and DECISIONS.md logged rejection
     const agentsMd = fs.readFileSync(path.join(fx.harnessRepo, "AGENTS.md"), "utf8");
@@ -629,14 +629,14 @@ test("runRetro saves checkpoint on abort and resumes to completion", async () =>
     };
     await assert.rejects(() => runRetro(fx.config, { llm: abortingLlm, signal: controller.signal }));
 
-    // p1 adopted & committed; p2 issue pending; session cursor NOT advanced
+    // p1 staged for end-of-run batch benchmark; p2 issue pending; session cursor NOT advanced
     const cp = loadCheckpoint(fx.config.stateFile);
     assert.ok(cp);
     assert.equal(cp.pending.length, 1);
     assert.equal(cp.pending[0]?.id, "p2");
-    assert.equal(cp.adopted.length, 1);
+    assert.equal(cp.stagedAdopted?.length, 1);
     assert.equal(loadState(fx.config.stateFile).lastRunIso, null);
-    assert.equal(getRecentCommits(fx.harnessRepo, 10).length, 2);
+    assert.equal(getRecentCommits(fx.harnessRepo, 10).length, 1);
 
     // Resume: issue spotter must not run again; the pending issue is drafted, judged, committed.
     const resumeLlm: LlmClient = {

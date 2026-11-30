@@ -1,0 +1,341 @@
+import type { ProposalAction } from "./git.ts";
+import { extractJson } from "./json-extract.ts";
+
+export interface Proposal {
+  id: string;
+  action: ProposalAction;
+  path: string;
+  title: string;
+  rationale: string;
+  evidence: string[];
+  historyCheck: string;
+  content: string | null;
+}
+
+export interface JudgeVerdict {
+  verdict: "adopt" | "reject";
+  reason: string;
+  oscillationRisk: "none" | "low" | "high";
+}
+
+/** A generalizable problem found in the sessions (phase 1) — not a solution yet. */
+export interface RetroIssue {
+  id: string;
+  title: string;
+  description: string;
+  evidence: string[];
+}
+
+const VALID_ACTIONS = new Set<ProposalAction>(["add", "update", "expand", "shrink"]);
+const VALID_RISKS = new Set<"none" | "low" | "high">(["none", "low", "high"]);
+
+function coerceEvidence(value: unknown, label: string): string[] {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? [trimmed] : [];
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((e): e is string => typeof e === "string")
+      .map((e) => e.trim())
+      .filter(Boolean);
+  }
+  if (value === undefined || value === null) {
+    return [];
+  }
+  throw new Error(`${label} field 'evidence' must be a string array.`);
+}
+
+function proposalFromObject(obj: Record<string, unknown>): Proposal {
+  if (typeof obj.id !== "string" || obj.id.trim().length === 0) {
+    throw new Error("Proposal missing non-empty string field 'id'.");
+  }
+  const actionNorm = typeof obj.action === "string" ? obj.action.trim().toLowerCase() : "";
+  if (!VALID_ACTIONS.has(actionNorm as ProposalAction)) {
+    throw new Error(`Proposal '${obj.id}' has invalid action: ${String(obj.action)}`);
+  }
+  if (typeof obj.path !== "string" || obj.path.trim().length === 0) {
+    throw new Error(`Proposal '${obj.id}' missing non-empty string field 'path'.`);
+  }
+  if (typeof obj.title !== "string" || obj.title.trim().length === 0) {
+    throw new Error(`Proposal '${obj.id}' missing non-empty string field 'title'.`);
+  }
+  if (typeof obj.rationale !== "string" || obj.rationale.trim().length === 0) {
+    throw new Error(`Proposal '${obj.id}' missing non-empty string field 'rationale'.`);
+  }
+  const evidence = coerceEvidence(obj.evidence, `Proposal '${obj.id}'`);
+  const historyCheck =
+    typeof obj.historyCheck === "string" ? obj.historyCheck.trim() : "";
+  if (obj.content !== null && typeof obj.content !== "string") {
+    throw new Error(`Proposal '${obj.id}' field 'content' must be a string or null.`);
+  }
+  return {
+    id: obj.id.trim(),
+    action: actionNorm as ProposalAction,
+    path: obj.path.trim(),
+    title: obj.title.trim(),
+    rationale: obj.rationale.trim(),
+    evidence,
+    historyCheck,
+    content: obj.content,
+  };
+}
+
+export function parseProposals(rawText: string, maxProposals: number): Proposal[] {
+  const parsed = extractJson(rawText);
+  if (!Array.isArray(parsed)) {
+    throw new Error("Proposer output must be a JSON array.");
+  }
+  const items = maxProposals > 0 ? parsed.slice(0, maxProposals) : parsed;
+  return items.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("Each proposal must be a JSON object.");
+    }
+    return proposalFromObject(item as Record<string, unknown>);
+  });
+}
+
+/** Parse a single drafted proposal object (phase 2 of the proposer). */
+export function parseSingleProposal(rawText: string): Proposal {
+  let parsed = extractJson(rawText);
+  if (Array.isArray(parsed) && parsed.length > 0) {
+    parsed = parsed[0];
+  }
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const rec = parsed as Record<string, unknown>;
+    if (rec.proposal && typeof rec.proposal === "object" && !Array.isArray(rec.proposal)) {
+      parsed = rec.proposal;
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Draft output must be a single JSON object.");
+  }
+  return proposalFromObject(parsed as Record<string, unknown>);
+}
+
+function issueFromObject(item: unknown): RetroIssue {
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    throw new Error("Each issue must be a JSON object.");
+  }
+  const obj = item as Record<string, unknown>;
+  if (typeof obj.id !== "string" || obj.id.trim().length === 0) {
+    throw new Error("Issue missing non-empty string field 'id'.");
+  }
+  if (typeof obj.title !== "string" || obj.title.trim().length === 0) {
+    throw new Error(`Issue '${obj.id}' missing non-empty string field 'title'.`);
+  }
+  if (typeof obj.description !== "string" || obj.description.trim().length === 0) {
+    throw new Error(`Issue '${obj.id}' missing non-empty string field 'description'.`);
+  }
+  const evidence = coerceEvidence(obj.evidence, `Issue '${obj.id}'`);
+  return {
+    id: obj.id.trim(),
+    title: obj.title.trim(),
+    description: obj.description.trim(),
+    evidence,
+  };
+}
+
+/** Parse the issue list: which generalizable problems the sessions reveal. */
+export function parseIssues(rawText: string, maxIssues: number): RetroIssue[] {
+  let parsed = extractJson(rawText);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const rec = parsed as Record<string, unknown>;
+    const wrapped = rec.issues ?? rec.items ?? rec.problems;
+    if (Array.isArray(wrapped)) {
+      parsed = wrapped;
+    } else if (typeof rec.id === "string" && typeof rec.title === "string") {
+      parsed = [rec];
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error("Issue output must be a JSON array.");
+  }
+  const items = maxIssues > 0 ? parsed.slice(0, maxIssues) : parsed;
+  if (items.length === 0) {
+    return [];
+  }
+  const valid: RetroIssue[] = [];
+  let firstError: unknown;
+  for (const item of items) {
+    try {
+      valid.push(issueFromObject(item));
+    } catch (err) {
+      firstError ??= err;
+    }
+  }
+  if (valid.length === 0 && firstError) {
+    throw firstError;
+  }
+  return valid;
+}
+
+export function parseJudgeVerdict(rawText: string): JudgeVerdict {
+  let parsed = extractJson(rawText);
+  if (Array.isArray(parsed) && parsed.length > 0) {
+    parsed = parsed[0];
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Judge output must be a JSON object.");
+  }
+  const obj = parsed as Record<string, unknown>;
+  const verdictNorm = typeof obj.verdict === "string" ? obj.verdict.trim().toLowerCase() : "";
+  if (verdictNorm !== "adopt" && verdictNorm !== "reject") {
+    throw new Error(`Invalid judge verdict: ${String(obj.verdict)}`);
+  }
+  if (typeof obj.reason !== "string" || obj.reason.trim().length === 0) {
+    throw new Error("Judge output missing non-empty 'reason'.");
+  }
+  const riskNorm =
+    typeof obj.oscillationRisk === "string" ? obj.oscillationRisk.trim().toLowerCase() : "";
+  const oscillationRisk = VALID_RISKS.has(riskNorm as "none" | "low" | "high")
+    ? (riskNorm as "none" | "low" | "high")
+    : "low";
+
+  return {
+    verdict: verdictNorm,
+    reason: obj.reason.trim(),
+    oscillationRisk,
+  };
+}
+
+function harnessContextUser(params: {
+  harnessTreeText: string;
+  gitHistory: string;
+  decisions: string;
+  sessionDigestsText: string;
+}): string {
+  return [
+    "=== CURRENT HARNESS TREE ===",
+    params.harnessTreeText,
+    "",
+    "=== COMPLETE GIT HISTORY ===",
+    params.gitHistory,
+    "",
+    "=== DECISIONS.MD (PREVIOUSLY REJECTED PROPOSALS) ===",
+    params.decisions || "(empty)",
+    "",
+    "=== RECENT SCRUBBED SESSION FRICTION DIGESTS ===",
+    params.sessionDigestsText,
+  ].join("\n");
+}
+
+function tokenEconomyRule(agentsMdTokens: number, maxAgentsMdTokens: number): string {
+  return `TOKEN ECONOMY: AGENTS.md is loaded on EVERY turn (current: ~${agentsMdTokens} / ${maxAgentsMdTokens} est. tokens budget). Keep AGENTS.md ultra-terse (1-line rules). Move specialized or longer workflows into on-demand skills/* or prompts/* instead of bloating AGENTS.md. Never exceed the AGENTS.md token budget without pruning.`;
+}
+
+/** Phase 1: collect the list of generalizable ISSUES (problems), not solutions. */
+export function buildIssuePrompt(params: {
+  harnessTreeText: string;
+  gitHistory: string;
+  decisions: string;
+  sessionDigestsText: string;
+  maxIssues: number;
+}): { system: string; user: string } {
+  const system = [
+    "You are the Issue Spotter in pi-retro, an offline self-improvement loop for an AI coding agent harness.",
+    "Read the session friction digests and collect a list of distinct, generalizable ISSUES (problems) — recurring patterns that hurt the agent across projects. You do NOT propose solutions yet; a later phase drafts proposals for each issue.",
+    "",
+    "STRICT RULES:",
+    params.maxIssues > 0
+      ? `1. Collect between 0 and ${params.maxIssues} issues. Returning [] (0 issues) is explicitly encouraged when sessions show no generalizable friction.`
+      : "1. Collect as many distinct issues as the session evidence supports — one per generalizable friction pattern. Returning [] (0 issues) is explicitly encouraged when sessions show no generalizable friction. Do not pad with one-off or duplicate problems.",
+    "2. An issue must be a GENERAL recurring problem (cross-project), not a one-off task mistake. Merge duplicates.",
+    "3. Every issue MUST cite concrete session evidence (session ID + quote/pattern).",
+    "4. ANTI-OSCILLATION: Inspect the COMPLETE git history and DECISIONS.md. Do not re-report an issue whose fix was already adopted, nor a previously rejected idea, unless new evidence shows it still recurs.",
+    "5. Describe the problem only — do NOT prescribe a file, action, or solution (that is the proposal phase).",
+    "6. Return ONLY a strict JSON array of issues (no markdown commentary outside JSON):",
+    "[",
+    "  {",
+    '    "id": "short-kebab-id",',
+    '    "title": "Concise problem statement",',
+    '    "description": "What goes wrong, why it is general, and its impact",',
+    '    "evidence": ["session <id>: <concrete friction observation>"]',
+    "  }",
+    "]",
+  ].join("\n");
+  return { system, user: harnessContextUser(params) };
+}
+
+/** Phase 2: draft one complete proposal (solution) addressing a single issue. */
+export function buildDraftPrompt(params: {
+  issue: RetroIssue;
+  issues: RetroIssue[];
+  harnessTreeText: string;
+  gitHistory: string;
+  decisions: string;
+  sessionDigestsText: string;
+  agentsMdTokens: number;
+  maxAgentsMdTokens: number;
+}): { system: string; user: string } {
+  const system = [
+    "You are the Proposer in pi-retro. Draft ONE complete, high-leverage proposal (solution) that addresses the issue below.",
+    "",
+    "STRICT RULES:",
+    "1. Address exactly this issue with the single best small, targeted change to a harness file (AGENTS.md, skills/*, prompts/*, or a helper script). Choose the action and path yourself.",
+    "2. Allowed actions: \"add\", \"update\", \"expand\", or \"shrink\" (pruning bloat is encouraged).",
+    "3. Cite concrete session evidence (session ID + quote/pattern) and explain why the fix is a general rule rather than a one-off patch.",
+    "4. ANTI-OSCILLATION RULE: Check the COMPLETE git history and DECISIONS.md. NEVER re-introduce a reverted commit or previously rejected idea unless new session evidence directly addresses the original failure reason.",
+    "5. SCOPE SAFETY: Only target relative paths inside the harness repo (never .., absolute paths, .git, or extension source code). Never delete DECISIONS.md.",
+    `6. ${tokenEconomyRule(params.agentsMdTokens, params.maxAgentsMdTokens)}`,
+    "7. Return ONLY a strict JSON object matching this schema (no markdown commentary outside JSON):",
+    "{",
+    '  "id": "short-kebab-id",',
+    '  "action": "add" | "update" | "expand" | "shrink",',
+    '  "path": "skills/example.md",',
+    '  "title": "Concise imperative title",',
+    '  "rationale": "Why this general improvement helps and how it addresses the issue",',
+    '  "evidence": ["session <id>: <concrete friction observation>"],',
+    '  "historyCheck": "Explicit check against git history and DECISIONS.md",',
+    '  "content": "<full new file content, or null to delete file>"',
+    "}",
+  ].join("\n");
+  const user = [
+    "=== ISSUE TO ADDRESS ===",
+    JSON.stringify(params.issue, null, 2),
+    "",
+    "=== ALL ISSUES (context only — address just the issue above) ===",
+    JSON.stringify(
+      params.issues.map((i) => ({ id: i.id, title: i.title })),
+      null,
+      2,
+    ),
+    "",
+    harnessContextUser(params),
+  ].join("\n");
+  return { system, user };
+}
+
+export function buildJudgePrompt(params: {
+  proposal: Proposal;
+  tokenRoiBrief: string;
+  harnessTreeText: string;
+  gitHistory: string;
+  decisions: string;
+  sessionDigestsText: string;
+}): { system: string; user: string } {
+  const system = [
+    "You are the independent Judge in pi-retro. You gate changes to the agent harness; adopted proposals are auto-committed without human diff review.",
+    "Evaluate the single proposal below against FIVE criteria:",
+    "1. Session evidence: Is the problem real, recurring, and supported by the session digests, or is it a one-off / hallucinated issue?",
+    "2. Harness quality: Does it improve the harness without contradicting existing rules or over-specifying?",
+    "3. Anti-oscillation: Check the COMPLETE git history (including reverts) and DECISIONS.md. Reject if it bounces back toward a reverted commit or previously rejected idea without compelling new evidence addressing the original failure reason.",
+    "4. Scope safety: Relative path inside the harness repo, no path traversal, no .git edits, no secrets, no extension self-modification.",
+    "5. Token economy & ROI: pi stays lean (~8-10k tokens per call). AGENTS.md is always-on every turn, whereas skills/* and prompts/* are on-demand. Weigh the per-turn token cost against generous expected future savings (a single avoided user correction or tool-error retry saves ~8-10k tokens!) and the bounded past-history check below. Reject verbose prose or low-ROI AGENTS.md additions; favor terse 1-line rules, shrink/pruning edits, or moving specialized workflows to skills/*.",
+    "",
+    "When in doubt, REJECT. Return ONLY a strict JSON object:",
+    '{ "verdict": "adopt" | "reject", "reason": "max 2 sentences; lead with the decisive factor", "oscillationRisk": "none" | "low" | "high" }',
+  ].join("\n");
+
+  const user = [
+    "=== PROPOSAL TO EVALUATE ===",
+    JSON.stringify(params.proposal, null, 2),
+    "",
+    "=== TOKEN COST & BOUNDED PAST-SAVINGS BRIEF ===",
+    params.tokenRoiBrief,
+    "",
+    harnessContextUser(params),
+  ].join("\n");
+
+  return { system, user };
+}

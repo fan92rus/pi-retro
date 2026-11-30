@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { assertValidSha } from "./utils.ts";
 
 export type ProposalAction = "add" | "update" | "expand" | "shrink";
 
@@ -67,6 +68,20 @@ export function assertCleanWorkingTree(harnessRepo: string): void {
     throw new Error(
       `Harness repository has uncommitted changes (${harnessRepo}). Commit or stash them before running /retro.`,
     );
+  }
+}
+
+/**
+ * Restore the harness working tree to HEAD and remove untracked files created
+ * during a failed apply/commit step. Safe because runRetro verifies a clean
+ * working tree before touching disk.
+ */
+export function resetWorkingTree(harnessRepo: string): void {
+  try {
+    runGit(harnessRepo, ["reset", "--hard", "HEAD"]);
+    runGit(harnessRepo, ["clean", "-fd"]);
+  } catch {
+    // best-effort cleanup
   }
 }
 
@@ -175,35 +190,37 @@ export function commitRejection(
   ].join("\n");
 
   fs.writeFileSync(decisionsPath, existing + entry + "\n", "utf8");
-  runGit(harnessRepo, ["add", "--", "DECISIONS.md"]);
+  try {
+    runGit(harnessRepo, ["add", "--", "DECISIONS.md"]);
 
-  if (!hasStagedChanges(harnessRepo)) {
-    return { committed: false, sha: null, fullSha: null };
+    if (!hasStagedChanges(harnessRepo)) {
+      return { committed: false, sha: null, fullSha: null };
+    }
+
+    const sanitizedId = proposal.id.replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 60) || "proposal";
+    const commitMsg = [
+      `retro(reject): record rejected proposal ${sanitizedId}`,
+      "",
+      `Component: ${proposal.path}`,
+      `Proposer: ${proposerModel}`,
+      `Judge: ${judgeModel} (verdict: reject, oscillationRisk: ${verdict.oscillationRisk})`,
+      "",
+      `Reason: ${verdict.reason.trim()}`,
+    ].join("\n");
+
+    runGit(harnessRepo, ["commit", "-m", commitMsg]);
+    const fullSha = runGit(harnessRepo, ["rev-parse", "HEAD"]).trim();
+    const sha = runGit(harnessRepo, ["rev-parse", "--short", "HEAD"]).trim();
+    return { committed: true, sha, fullSha };
+  } catch (err) {
+    resetWorkingTree(harnessRepo);
+    throw err;
   }
-
-  const sanitizedId = proposal.id.replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 60) || "proposal";
-  const commitMsg = [
-    `retro(reject): record rejected proposal ${sanitizedId}`,
-    "",
-    `Component: ${proposal.path}`,
-    `Proposer: ${proposerModel}`,
-    `Judge: ${judgeModel} (verdict: reject, oscillationRisk: ${verdict.oscillationRisk})`,
-    "",
-    `Reason: ${verdict.reason.trim()}`,
-  ].join("\n");
-
-  runGit(harnessRepo, ["commit", "-m", commitMsg]);
-  const fullSha = runGit(harnessRepo, ["rev-parse", "HEAD"]).trim();
-  const sha = runGit(harnessRepo, ["rev-parse", "--short", "HEAD"]).trim();
-  return { committed: true, sha, fullSha };
 }
 
 export function revertCommit(harnessRepo: string, sha: string): RevertResult {
   ensureGitRepo(harnessRepo);
-  const trimmed = sha.trim();
-  if (!/^[0-9a-fA-F]{4,40}$/.test(trimmed)) {
-    throw new Error(`Invalid commit SHA: ${sha}`);
-  }
+  const trimmed = assertValidSha(sha);
 
   const resolvedTarget = runGit(harnessRepo, ["rev-parse", "--short", trimmed]).trim();
   runGit(harnessRepo, ["revert", "--no-edit", trimmed]);

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isRecord, writeFileAtomic } from "./utils.ts";
 
 export type LlmProvider = "openai-compatible" | "anthropic";
 
@@ -22,7 +23,11 @@ export interface BenchmarkConfig {
   maxCasesPerRun: number;
   autoCaptureFriction: boolean;
   maxFrictionSamples: number;
-  /** Optional dedicated model for running benchmark completions (defaults to proposer). */
+  /** CLI command used to run headless pi evaluations (default: "pi"). */
+  piCommand: string;
+  /** Per-eval-case timeout in ms for headless pi execution (default: 120000). */
+  timeoutMs: number;
+  /** Optional dedicated model override passed to pi (--provider / --model). */
   model?: ModelConfig;
 }
 
@@ -58,6 +63,8 @@ export const DEFAULT_BENCHMARK_ENABLED = true;
 export const DEFAULT_BENCHMARK_MAX_CASES = 10;
 export const DEFAULT_BENCHMARK_AUTO_CAPTURE_FRICTION = true;
 export const DEFAULT_BENCHMARK_MAX_FRICTION_SAMPLES = 20;
+export const DEFAULT_BENCHMARK_PI_COMMAND = "pi";
+export const DEFAULT_BENCHMARK_TIMEOUT_MS = 120_000;
 
 export function expandHome(filePath: string): string {
   if (filePath === "~") {
@@ -67,10 +74,6 @@ export function expandHome(filePath: string): string {
     return path.join(os.homedir(), filePath.slice(2));
   }
   return filePath;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function validateModelConfig(raw: unknown, label: string): ModelConfig {
@@ -251,6 +254,8 @@ export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
     maxCasesPerRun: DEFAULT_BENCHMARK_MAX_CASES,
     autoCaptureFriction: DEFAULT_BENCHMARK_AUTO_CAPTURE_FRICTION,
     maxFrictionSamples: DEFAULT_BENCHMARK_MAX_FRICTION_SAMPLES,
+    piCommand: DEFAULT_BENCHMARK_PI_COMMAND,
+    timeoutMs: DEFAULT_BENCHMARK_TIMEOUT_MS,
   };
   if (raw.benchmark !== undefined) {
     if (!isRecord(raw.benchmark)) {
@@ -291,6 +296,22 @@ export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
         );
       }
       benchmark.maxFrictionSamples = raw.benchmark.maxFrictionSamples;
+    }
+    if (raw.benchmark.piCommand !== undefined) {
+      if (typeof raw.benchmark.piCommand !== "string" || raw.benchmark.piCommand.trim().length === 0) {
+        throw new Error("Invalid config.benchmark.piCommand: expected a non-empty string.");
+      }
+      benchmark.piCommand = raw.benchmark.piCommand.trim();
+    }
+    if (raw.benchmark.timeoutMs !== undefined) {
+      if (
+        typeof raw.benchmark.timeoutMs !== "number" ||
+        !Number.isInteger(raw.benchmark.timeoutMs) ||
+        raw.benchmark.timeoutMs < 1000
+      ) {
+        throw new Error("Invalid config.benchmark.timeoutMs: expected an integer >= 1000.");
+      }
+      benchmark.timeoutMs = raw.benchmark.timeoutMs;
     }
     if (raw.benchmark.model !== undefined) {
       benchmark.model = validateModelConfig(raw.benchmark.model, "benchmark.model");
@@ -366,6 +387,5 @@ export function loadState(stateFile: string): RetroState {
 
 export function saveState(stateFile: string, state: RetroState): void {
   const resolved = path.resolve(expandHome(stateFile));
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  fs.writeFileSync(resolved, JSON.stringify(state, null, 2) + "\n", "utf8");
+  writeFileAtomic(resolved, JSON.stringify(state, null, 2) + "\n");
 }
