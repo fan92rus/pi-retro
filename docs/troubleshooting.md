@@ -60,7 +60,7 @@ When `benchmark.enabled` is `true` and `harness/evals/*.json` cases exist, `/ret
 If later commits modified the same lines as `<sha>`, `git revert` may stop with a conflict. Resolve it manually in `harness/`:
 
 ```bash
-cd ~/pi-retro/harness
+cd ~/.pi/agent/pi-retro-harness
 git status
 # Edit conflicted files, then:
 git add -A && git revert --continue
@@ -70,7 +70,7 @@ git revert --abort
 
 ## `npm run typecheck` reports missing `node:*` types
 
-Node >= 22.6 runs `.ts` files natively without `node_modules`, so `npm test` works out of the box. For `npm run typecheck` (`tsc --noEmit`), install dev dependencies once:
+Node >= 22.18 runs `.ts` files natively without `node_modules`, so `npm test` works out of the box. For `npm run typecheck` (`tsc --noEmit`), install dev dependencies once:
 
 ```bash
 npm install

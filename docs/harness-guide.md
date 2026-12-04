@@ -35,13 +35,13 @@ Because git is the sole state store, standard git tools give you full visibility
 
 ```bash
 # Compact history of all harness changes, rejections, and reverts
-git -C ~/pi-retro/harness log --oneline
+git -C ~/.pi/agent/pi-retro-harness log --oneline
 
 # Full commit message (including Rationale, Evidence, and Judge-Notes) + diff
-git -C ~/pi-retro/harness show <sha>
+git -C ~/.pi/agent/pi-retro-harness show <sha>
 
 # History of AGENTS.md only
-git -C ~/pi-retro/harness log -p -- AGENTS.md
+git -C ~/.pi/agent/pi-retro-harness log -p -- AGENTS.md
 ```
 
 Inside `pi`, `/retro status` shows the last 5 harness commits and eval counts at a glance.
@@ -75,8 +75,8 @@ A revert commit preserves both the original change and the fact that you reverte
 You can edit files in `harness/` directly at any time. Commit your manual edits with a clear message explaining **why** you made the change:
 
 ```bash
-git -C ~/pi-retro/harness add AGENTS.md
-git -C ~/pi-retro/harness commit -m "manual: keep test commands scoped to changed packages"
+git -C ~/.pi/agent/pi-retro-harness add AGENTS.md
+git -C ~/.pi/agent/pi-retro-harness commit -m "manual: keep test commands scoped to changed packages"
 ```
 
 Both Proposer and Judge read your manual commit messages on the next `/retro` run and respect them.

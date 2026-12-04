@@ -4,7 +4,7 @@ A lean, Harness²-inspired offline improvement loop for `pi`. Normal sessions st
 
 ## Quickstart
 
-Requires **Node.js >= 22.6** (zero runtime dependencies).
+Requires **Node.js >= 22.18** (zero runtime dependencies).
 
 ### 1. Install into `pi`
 
@@ -123,7 +123,7 @@ flowchart TD
 
 ## Development
 
-Requires Node.js >= 22.6 (zero runtime dependencies).
+Requires Node.js >= 22.18 (zero runtime dependencies).
 
 ```bash
 npm test          # Run unit & integration tests (node --test)

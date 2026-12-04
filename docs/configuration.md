@@ -7,7 +7,7 @@ You can override the config file path with the `PI_RETRO_CONFIG` environment var
 
 ```json
 {
-  "harnessRepo": "~/pi-retro/harness",
+  "harnessRepo": "~/.pi/agent/pi-retro-harness",
   "sessionsDir": "~/.pi/agent/sessions",
   "stateFile": "~/.pi/agent/pi-retro-state.json",
   "proposer": {
@@ -68,7 +68,7 @@ You can override the config file path with the `PI_RETRO_CONFIG` environment var
 | `maxCasesPerRun` | No | `10` | Maximum eval cases per benchmark gate (`0` = unlimited). Batches touching `AGENTS.md` or adding a file get the full gate up to this cap; scoped edits run only the cases targeting the changed paths plus a 2-case rotation sample. Cases that passed on both sides 5 runs in a row move to the back of the rotation. Baseline responses are cached in `<stateFile>.bench.json` while the harness tree is unchanged; a suspected regression is always re-run fresh on both sides. |
 | `autoCaptureFriction` | No | `true` | When a staged proposal passes and is committed, distill a scrubbed counterfactual friction eval into `harness/evals/`. |
 | `maxFrictionSamples` | No | `20` | FIFO cap on auto-captured friction eval files in `harness/evals/` (`0` = unlimited). |
-| `piCommand` | No | `"pi"` | CLI executable invoked to run real headless `pi --no-session -p ...` benchmark cases. |
+| `piCommand` | No | `"pi"` | CLI executable invoked to run real headless `pi --session-dir <tmp> -p ...` benchmark cases. |
 | `timeoutMs` | No | `120000` | Per-eval-case timeout in milliseconds (`>= 1000`). |
 | `model` | No | — | Optional dedicated model config (same schema as `proposer`/`judge`) passed to headless `pi` via `--provider` / `--model`. |
 

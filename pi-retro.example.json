@@ -1,5 +1,5 @@
 {
-  "harnessRepo": "~/pi-retro/harness",
+  "harnessRepo": "~/.pi/agent/pi-retro-harness",
   "sessionsDir": "~/.pi/agent/sessions",
   "stateFile": "~/.pi/agent/pi-retro-state.json",
   "proposer": {
