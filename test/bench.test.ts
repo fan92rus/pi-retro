@@ -453,12 +453,12 @@ test("runRetro runs batch benchmark ONCE at end of run and blocks whole batch on
             return JSON.stringify({
               id: "add-skill",
               action: "add",
-              path: "skills/helper.md",
+              path: "skills/helper/SKILL.md",
               title: "Add helper skill",
               rationale: "Helpful skill",
               evidence: ["session sess-bench-1: timeout"],
               historyCheck: "none",
-              content: "# Helper Skill\n",
+              content: "---\nname: helper\ndescription: Test skill helper.\n---\n# Helper Skill\n",
             });
           }
           return JSON.stringify({
@@ -484,8 +484,8 @@ test("runRetro runs batch benchmark ONCE at end of run and blocks whole batch on
       async run({ tree }) {
         runnerCalls += 1;
         const agents = tree.find((f) => f.path === "AGENTS.md")?.content ?? "";
-        const hasSkill = tree.some((f) => f.path === "skills/helper.md");
-        // Candidate has BOTH staged changes (AGENTS.md + skills/helper.md) in a single batch!
+        const hasSkill = tree.some((f) => f.path === "skills/helper/SKILL.md");
+        // Candidate has BOTH staged changes (AGENTS.md + skills/helper/SKILL.md) in a single batch!
         if (agents.includes("Always run the full suite")) {
           assert.equal(hasSkill, true, "candidate tree should contain all staged proposals together");
           return "I will run the full suite now.";
@@ -502,7 +502,7 @@ test("runRetro runs batch benchmark ONCE at end of run and blocks whole batch on
     assert.match(result.rejected[0]!.reason, /Benchmark regression/i);
     assert.match(result.rejected[1]!.reason, /Benchmark regression/i);
     // Neither staged file should have been committed to disk
-    assert.equal(fs.existsSync(path.join(fx.harnessRepo, "skills", "helper.md")), false);
+    assert.equal(fs.existsSync(path.join(fx.harnessRepo, "skills", "helper", "SKILL.md")), false);
     const decisions = fs.readFileSync(path.join(fx.harnessRepo, "DECISIONS.md"), "utf8");
     assert.match(decisions, /Benchmark regression/i);
     // Per-case judge detail reaches the user, but never the proposer-visible history

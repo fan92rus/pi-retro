@@ -222,8 +222,8 @@ test("runRetro end-to-end: adopts valid proposal, logs rejection, blocks unsafe 
         content: "# Harness\n\nBe concise.\n- Run targeted tests before full suite.\n",
       },
       {
-        id: "bloated-rule", action: "add", path: "skills/bloated.md", title: "Add 200-line checklist",
-        rationale: "Maybe useful", evidence: ["session sess-abc: timeout"], historyCheck: "None", content: "# Huge checklist\n",
+        id: "bloated-rule", action: "add", path: "skills/bloated/SKILL.md", title: "Add 200-line checklist",
+        rationale: "Maybe useful", evidence: ["session sess-abc: timeout"], historyCheck: "None", content: "---\nname: bloated\ndescription: Test skill bloated.\n---\n# Huge checklist\n",
       },
       {
         id: "escape-attempt", action: "update", path: "../extension/index.ts", title: "Self-edit extension",
@@ -468,8 +468,8 @@ test("maxProposalsPerRun 0 means unlimited: parse all proposals and judge every 
   // parseProposals keeps every item when unlimited, slices when capped.
   const five = JSON.stringify(
     [1, 2, 3, 4, 5].map((n) => ({
-      id: `p${n}`, action: "add", path: `skills/f${n}.md`, title: `T${n}`, rationale: "R",
-      evidence: ["session sess-abc: x"], historyCheck: "none", content: `# F${n}\n`,
+      id: `p${n}`, action: "add", path: `skills/f${n}/SKILL.md`, title: `T${n}`, rationale: "R",
+      evidence: ["session sess-abc: x"], historyCheck: "none", content: `---\nname: f${n}\ndescription: Test skill f${n}.\n---\n# F${n}\n`,
     })),
   );
   assert.equal(parseProposals(five, 0).length, 5);
@@ -480,8 +480,8 @@ test("maxProposalsPerRun 0 means unlimited: parse all proposals and judge every 
   try {
     const config = { ...fx.config, maxProposalsPerRun: 0 };
     const fourProposals: TestProposal[] = [1, 2, 3, 4].map((n) => ({
-      id: `p${n}`, action: "add", path: `skills/f${n}.md`, title: `T${n}`, rationale: "R",
-      evidence: ["session sess-abc: x"], historyCheck: "none", content: `# F${n}\n`,
+      id: `p${n}`, action: "add", path: `skills/f${n}/SKILL.md`, title: `T${n}`, rationale: "R",
+      evidence: ["session sess-abc: x"], historyCheck: "none", content: `---\nname: f${n}\ndescription: Test skill f${n}.\n---\n# F${n}\n`,
     }));
     let judgeCalls = 0;
     const llm = twoPhaseLlm(fourProposals, () => {
@@ -598,8 +598,8 @@ const checkpointProposalList: TestProposal[] = [
     evidence: ["session sess-abc: friction one"], historyCheck: "none", content: "# Harness\n\n- rule one\n",
   },
   {
-    id: "p2", action: "add", path: "skills/two.md", title: "Rule two", rationale: "R",
-    evidence: ["session sess-abc: friction two"], historyCheck: "none", content: "# Two\n",
+    id: "p2", action: "add", path: "skills/two/SKILL.md", title: "Rule two", rationale: "R",
+    evidence: ["session sess-abc: friction two"], historyCheck: "none", content: "---\nname: two\ndescription: Test skill two.\n---\n# Two\n",
   },
 ];
 const checkpointIssues = checkpointProposalList.map((p) => ({

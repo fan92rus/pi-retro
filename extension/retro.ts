@@ -29,6 +29,7 @@ import {
   applyHarnessEdit,
   formatHarnessTree,
   isProtectedEvalPath,
+  validateSkillEdit,
   readHarnessTree,
   resolveHarnessPath,
 } from "./harness.ts";
@@ -717,6 +718,7 @@ export async function runRetro(
       if (proposal.content === null && normalizedPath === "DECISIONS.md") {
         throw new Error("Cannot delete DECISIONS.md.");
       }
+      validateSkillEdit(normalizedPath, proposal.content, draftTree);
     } catch (err) {
       const reason = `Unsafe path rejected: ${err instanceof Error ? err.message : String(err)}`;
       skipped.push({

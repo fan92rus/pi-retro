@@ -8,12 +8,14 @@ The `harness/` directory is a **standalone git repository** (with its own `.git/
 harness/
 ├── AGENTS.md       # Core instructions, guardrails, and tool guidance
 ├── DECISIONS.md    # Anti-oscillation log of Judge-rejected & benchmark-rejected proposals
-├── skills/         # Reusable skills (auto-discovered by pi)
+├── skills/<name>/  # SKILL.md (+ optional scripts/), auto-discovered by pi
 ├── prompts/        # Prompt templates (auto-discovered by pi)
 └── evals/          # Protected benchmark evals & auto-captured counterfactual friction cases (*.json)
 ```
 
-Proposers are not restricted to `AGENTS.md` — they can also add, update, expand, or shrink files under `skills/`, `prompts/`, or helper scripts inside `harness/`. The `evals/` directory is **protected**: proposals cannot edit or delete eval files (they are only managed manually or auto-captured by the benchmark gate).
+Proposers are not restricted to `AGENTS.md` — they can also add, update, expand, or shrink files under `skills/`, `prompts/`, or helper scripts inside `harness/`.
+
+Skills must use pi's layout or pi drops them silently: `skills/<name>/SKILL.md` starting with frontmatter that has a single-line `description` (and an optional `name` that matches the folder name; lowercase, digits, single hyphens). Helper scripts go in `skills/<name>/scripts/` inside an existing skill; a file starting with `#!` is made executable. `validateSkillEdit` rejects any other shape before the Judge runs. Loose `skills/*.md` files from older harnesses are never loaded; move each one to `skills/<name>/SKILL.md` and add frontmatter. The `evals/` directory is **protected**: proposals cannot edit or delete eval files (they are only managed manually or auto-captured by the benchmark gate).
 
 ## How `pi` Loads the Harness
 
