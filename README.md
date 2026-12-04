@@ -13,7 +13,7 @@ Requires **Node.js >= 22.18** (zero runtime dependencies).
 > Copy & run in your terminal (use GitHub's copy button on the right):
 
 ```bash
-pi install npm:pi-retro
+pi install npm:@lifetime42/pi-retro
 # or straight from GitHub:
 pi install git:github.com/lifetime42/pi-retro
 ```

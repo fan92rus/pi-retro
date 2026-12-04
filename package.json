@@ -1,5 +1,5 @@
 {
-  "name": "pi-retro",
+  "name": "@lifetime42/pi-retro",
   "version": "0.3.0",
   "description": "Lean, Harness²-inspired offline improvement loop for pi with judge gating and git-versioned anti-oscillation history",
   "type": "module",
