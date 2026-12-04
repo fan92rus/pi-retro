@@ -126,7 +126,9 @@ A lean, Harness²-inspired offline improvement loop for `pi` (and optionally `op
   ]
   ```
 
-### Step 4: Judge (`Model B ≠ Model A`, `retro.ts`)
+### Step 4: Judge (separate agent, `retro.ts`)
+- The judge is always a **separate agent**: its own stateless call, its own system prompt, no shared context with the proposer.
+- A different model than the proposer helps (fewer shared blind spots), but never at the cost of judge strength: a weaker judge is worse than the same strong model judging independently.
 - Evaluates each proposal independently against:
   1. Session evidence (is the problem real and recurring, or a one-off?)
   2. Current harness tree (does it contradict or bloat existing rules?)

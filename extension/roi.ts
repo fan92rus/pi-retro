@@ -1,3 +1,4 @@
+import type { RetroRunRecord } from "./config.ts";
 import type { HarnessFile } from "./harness.ts";
 import type { Proposal } from "./prompts.ts";
 import type { SessionDigest } from "./sessions.ts";
@@ -183,4 +184,39 @@ export function formatTokenRoiBrief(params: {
   }
 
   return lines.join("\n");
+}
+
+const fmtTokens = (n: number): string =>
+  n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${Math.round(n / 1_000)}k` : String(n);
+
+/**
+ * Payback of /retro itself: what retros cost vs. how friction (and real tokens)
+ * per session moved between the earliest and latest runs. Correlational, not
+ * causal: task mix changes too.
+ */
+export function formatPayback(runs: RetroRunRecord[]): string {
+  const spent = runs.reduce((n, r) => n + r.retroTokens, 0);
+  const head = `Retro spend: ${fmtTokens(spent)} tokens over ${runs.length} run(s)`;
+  const scanned = runs.filter((r) => r.sessions > 0);
+  const window = Math.min(3, Math.floor(scanned.length / 2));
+  if (window === 0) {
+    return `${head} | trend: needs 2+ runs with sessions`;
+  }
+  const early = scanned.slice(0, window);
+  const late = scanned.slice(-window);
+  const perSession = (rs: RetroRunRecord[], pick: (r: RetroRunRecord) => number) =>
+    rs.reduce((n, r) => n + pick(r), 0) / Math.max(1, rs.reduce((n, r) => n + r.sessions, 0));
+  const fEarly = perSession(early, (r) => r.frictionTurns);
+  const fLate = perSession(late, (r) => r.frictionTurns);
+  const tEarly = perSession(early, (r) => r.sessionTokens);
+  const tLate = perSession(late, (r) => r.sessionTokens);
+  const lateSessions = late.reduce((n, r) => n + r.sessions, 0);
+  const saved = Math.max(0, (fEarly - fLate) * lateSessions * ESTIMATED_TOKENS_PER_FRICTION_TURN);
+  const pct = fEarly > 0 ? ` (${fLate <= fEarly ? "-" : "+"}${Math.round((Math.abs(fEarly - fLate) / fEarly) * 100)}%)` : "";
+  const tokens = tEarly > 0 || tLate > 0 ? ` | tokens/session ${fmtTokens(Math.round(tEarly))} -> ${fmtTokens(Math.round(tLate))}` : "";
+  return [
+    head,
+    `Trend (first ${window} vs last ${window} run(s)): friction/session ${fEarly.toFixed(2)} -> ${fLate.toFixed(2)}${pct}${tokens}`,
+    `Est. saved in last ${window} run(s): ~${fmtTokens(Math.round(saved))} tokens (~8k/friction turn; correlational)`,
+  ].join("\n");
 }

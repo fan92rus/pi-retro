@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,8 +12,8 @@ import { ensureGitRepo, runGit } from "./git.ts";
 import { isProtectedEvalPath, resolveHarnessPath, type HarnessFile } from "./harness.ts";
 import { extractJson, type LlmClient } from "./llm.ts";
 import { scrubSecrets } from "./scrub.ts";
-import type { FrictionContextTurn, FrictionSnapshot, SessionDigest } from "./sessions.ts";
-import { assertValidSha, isRecord } from "./utils.ts";
+import { sumSessionTokens, type FrictionContextTurn, type FrictionSnapshot, type SessionDigest } from "./sessions.ts";
+import { assertValidSha, isRecord, writeFileAtomic } from "./utils.ts";
 
 export interface HarnessRunRequest {
   tree: HarnessFile[];
@@ -31,6 +32,8 @@ export interface PiCliRunnerOptions {
   model?: ModelConfig;
   /** Override source pi agent dir for auth.json / models.json / settings.json (defaults to PI_CODING_AGENT_DIR or ~/.pi/agent). */
   sourceAgentDir?: string;
+  /** Accumulates real provider tokens spent by benchmark runs (read from each run's throwaway session). */
+  usage?: { tokens: number };
 }
 
 export type EvalCaseKind = "policy" | "friction";
@@ -202,46 +205,139 @@ export function loadEvalCases(harnessRepo: string): LoadedEvalCase[] {
   return loaded;
 }
 
+/** Non-target cases sampled per targeted gate, so every case still runs every few retros. */
+export const ROTATION_SAMPLE = 2;
+/** Consecutive both-pass runs after which a case carries no signal and drops to the back of the rotation. */
+export const SATURATION_STREAK = 5;
+
+export type BenchTier = "full" | "targeted";
+
+export interface EvalCaseStats {
+  passStreak: number;
+  lastRunAt: string;
+}
+
+/**
+ * AGENTS.md is loaded every turn and a new file can collide with anything, so
+ * those get the full gate; scoped edits to existing skills/prompts get a
+ * targeted one.
+ */
+export function benchTier(changes: Array<{ path: string; action: string }>): BenchTier {
+  return changes.some((c) => c.path === "AGENTS.md" || c.action === "add") ? "full" : "targeted";
+}
+
+/**
+ * Relevant cases (targetPath touched by the change) always come first. The rest
+ * are ordered for rotation: unsaturated before saturated, least recently run
+ * first, then manual, then newest. `full` fills up to `maxCases` (0 = all);
+ * `targeted` adds only ROTATION_SAMPLE of the rest.
+ */
 export function selectEvalCases(
   loaded: LoadedEvalCase[],
-  options: { maxCases: number; targetPath?: string; targetPaths?: string[] },
+  options: {
+    maxCases: number;
+    targetPath?: string;
+    targetPaths?: string[];
+    tier?: BenchTier;
+    stats?: Record<string, EvalCaseStats>;
+  },
 ): LoadedEvalCase[] {
-  const maxCases = options.maxCases;
-  if (maxCases <= 0 || loaded.length <= maxCases) {
-    return [...loaded];
-  }
-
-  const targetSet = new Set<string>();
+  const budget = options.maxCases > 0 ? options.maxCases : Infinity;
+  const targetSet = new Set<string>(options.targetPaths ?? []);
   if (options.targetPath) {
     targetSet.add(options.targetPath);
   }
-  for (const p of options.targetPaths ?? []) {
-    targetSet.add(p);
-  }
+  const stats = options.stats ?? {};
 
   const scored = loaded.map((item) => {
     const ec = item.evalCase;
-    const matchesTarget = ec.targetPath && targetSet.has(ec.targetPath) ? 1 : 0;
-    const isManual = ec.source === "manual" ? 1 : 0;
+    const st = stats[ec.id];
     const ts = ec.createdAt ? Date.parse(ec.createdAt) : 0;
-    const sortTs = Number.isFinite(ts) ? ts : 0;
-    return { item, matchesTarget, isManual, sortTs };
+    const lastRun = st ? Date.parse(st.lastRunAt) : 0;
+    return {
+      item,
+      relevant: Boolean(ec.targetPath && targetSet.has(ec.targetPath)),
+      saturated: (st?.passStreak ?? 0) >= SATURATION_STREAK ? 1 : 0,
+      lastRun: Number.isFinite(lastRun) ? lastRun : 0,
+      isManual: ec.source === "manual" ? 1 : 0,
+      sortTs: Number.isFinite(ts) ? ts : 0,
+    };
   });
 
-  scored.sort((a, b) => {
-    if (b.matchesTarget !== a.matchesTarget) {
-      return b.matchesTarget - a.matchesTarget;
-    }
-    if (b.isManual !== a.isManual) {
-      return b.isManual - a.isManual;
-    }
-    if (b.sortTs !== a.sortTs) {
-      return b.sortTs - a.sortTs;
-    }
-    return a.item.evalCase.id.localeCompare(b.item.evalCase.id);
-  });
+  const rotationOrder = (a: (typeof scored)[number], b: (typeof scored)[number]): number =>
+    a.saturated - b.saturated ||
+    a.lastRun - b.lastRun ||
+    b.isManual - a.isManual ||
+    b.sortTs - a.sortTs ||
+    a.item.evalCase.id.localeCompare(b.item.evalCase.id);
 
-  return scored.slice(0, maxCases).map((s) => s.item);
+  const relevant = scored.filter((s) => s.relevant).sort(rotationOrder).slice(0, budget);
+  const rest = scored.filter((s) => !s.relevant).sort(rotationOrder);
+  const restSlots = Math.min(
+    budget - relevant.length,
+    options.tier === "targeted" ? ROTATION_SAMPLE : Infinity,
+  );
+  return [...relevant, ...rest.slice(0, Math.max(0, restSlots))].map((s) => s.item);
+}
+
+/** Hash of everything a benchmark run actually loads (DECISIONS.md and evals/ are never materialized). */
+export function hashBenchTree(tree: HarnessFile[]): string {
+  const h = createHash("sha256");
+  for (const f of [...tree].sort((a, b) => a.path.localeCompare(b.path))) {
+    if (f.path === "DECISIONS.md" || isProtectedEvalPath(f.path)) continue;
+    h.update(f.path).update("\0").update(f.content).update("\0");
+  }
+  return h.digest("hex");
+}
+
+export function baselineCacheKey(evalCase: BenchEvalCase, runnerModel?: ModelConfig): string {
+  return createHash("sha256")
+    .update(JSON.stringify([evalCase, runnerModel?.piProvider ?? null, runnerModel?.model ?? null]))
+    .digest("hex");
+}
+
+/**
+ * Persistent benchmark memory next to the state file: baseline responses for
+ * one harness tree (reused while it is unchanged) and per-case run stats for
+ * rotation/saturation.
+ */
+export interface BenchState {
+  baselineTreeHash: string;
+  baselines: Record<string, string>;
+  cases: Record<string, EvalCaseStats>;
+}
+
+export function benchStatePathFor(stateFile: string): string {
+  return stateFile.replace(/(\.json)?$/, ".bench.json");
+}
+
+export function loadBenchState(stateFile: string): BenchState {
+  try {
+    const raw = JSON.parse(fs.readFileSync(benchStatePathFor(stateFile), "utf8")) as unknown;
+    if (isRecord(raw) && typeof raw.baselineTreeHash === "string" && isRecord(raw.baselines) && isRecord(raw.cases)) {
+      return raw as unknown as BenchState;
+    }
+  } catch {
+    // missing or corrupt: start empty (it is only a cache)
+  }
+  return { baselineTreeHash: "", baselines: {}, cases: {} };
+}
+
+export function saveBenchState(stateFile: string, state: BenchState): void {
+  writeFileAtomic(benchStatePathFor(stateFile), JSON.stringify(state) + "\n");
+}
+
+/** Record one gate run: streak grows only when both sides passed without regression. */
+export function updateCaseStats(
+  state: BenchState,
+  results: BenchmarkCaseCompareResult[],
+  nowIso: string,
+): void {
+  for (const r of results) {
+    const bothPass = r.baselinePass && r.candidatePass && !r.regressed;
+    const prev = state.cases[r.id]?.passStreak ?? 0;
+    state.cases[r.id] = { passStreak: bothPass ? prev + 1 : 0, lastRunAt: nowIso };
+  }
 }
 
 export function applyVirtualEdit(
@@ -530,7 +626,7 @@ function execPiAsync(
 }
 
 /**
- * Runs real headless `pi` (`pi --no-session -p <prompt>`) in an ephemeral temp
+ * Runs real headless `pi` (`pi --session-dir <tmp> -p <prompt>`) in an ephemeral temp
  * workspace with full tools enabled and an isolated `PI_CODING_AGENT_DIR`
  * materialized from the harness tree.
  */
@@ -549,7 +645,9 @@ export function createPiCliRunner(options: PiCliRunnerOptions = {}): HarnessRunn
         ? AbortSignal.any([timeoutSignal, request.signal])
         : timeoutSignal;
 
-      const args: string[] = ["--no-session"];
+      // A throwaway session inside the throwaway agent dir: its `usage` entries are the real token cost.
+      const sessionDir = path.join(agentDir, "sessions");
+      const args: string[] = ["--session-dir", sessionDir];
       if (options.model?.piProvider) {
         args.push("--provider", options.model.piProvider);
       }
@@ -572,6 +670,9 @@ export function createPiCliRunner(options: PiCliRunnerOptions = {}): HarnessRunn
         });
         return stdout.trim();
       } finally {
+        if (options.usage) {
+          options.usage.tokens += sumSessionTokens(sessionDir);
+        }
         fs.rmSync(workspaceDir, { recursive: true, force: true });
         fs.rmSync(agentDir, { recursive: true, force: true });
       }
@@ -591,6 +692,11 @@ export async function runBenchmarkCompare(params: {
   judgeModel: ModelConfig;
   llm: LlmClient;
   signal?: AbortSignal;
+  /** Baseline responses for THIS baselineTree, keyed by baselineCacheKey; read and filled in place. */
+  baselineCache?: Record<string, string>;
+  /** Filled with first-run candidate responses: once the candidate is committed they are the next baseline. */
+  candidateResponses?: Record<string, string>;
+  usage?: { tokens: number };
 }): Promise<BenchmarkCompareResult> {
   const totalCasesAvailable = params.totalCasesAvailable ?? params.evalCases.length;
   if (params.evalCases.length === 0) {
@@ -613,6 +719,7 @@ export async function runBenchmarkCompare(params: {
       piCommand: params.piCommand,
       timeoutMs: params.timeoutMs,
       model: params.runnerModel,
+      usage: params.usage,
     });
 
   const results: BenchmarkCaseCompareResult[] = [];
@@ -621,22 +728,32 @@ export async function runBenchmarkCompare(params: {
   let regressions = 0;
   let improvements = 0;
 
-  const runCase = async (evalCase: BenchEvalCase): Promise<BenchmarkCaseCompareResult> => {
+  const runCase = async (evalCase: BenchEvalCase, fresh = false): Promise<BenchmarkCaseCompareResult> => {
     params.signal?.throwIfAborted();
     const userPrompt = buildEvalUserPrompt(evalCase);
 
-    const baselineResponse = await runner.run({
-      tree: params.baselineTree,
-      prompt: userPrompt,
-      evalCase,
-      signal: params.signal,
-    });
+    const cacheKey = baselineCacheKey(evalCase, params.runnerModel);
+    const cached = fresh ? undefined : params.baselineCache?.[cacheKey];
+    const baselineResponse =
+      cached ??
+      (await runner.run({
+        tree: params.baselineTree,
+        prompt: userPrompt,
+        evalCase,
+        signal: params.signal,
+      }));
+    if (params.baselineCache && cached === undefined) {
+      params.baselineCache[cacheKey] = baselineResponse;
+    }
     const candidateResponse = await runner.run({
       tree: params.candidateTree,
       prompt: userPrompt,
       evalCase,
       signal: params.signal,
     });
+    if (params.candidateResponses && !fresh) {
+      params.candidateResponses[cacheKey] = candidateResponse;
+    }
 
     const baseDet = evaluateDeterministic(evalCase, baselineResponse);
     const candDet = evaluateDeterministic(evalCase, candidateResponse);
@@ -697,7 +814,8 @@ export async function runBenchmarkCompare(params: {
     let result = await runCase(evalCase);
     // One noisy run/judge call must not sink a batch: a regression counts only if a fresh re-run reproduces it.
     if (result.regressed) {
-      const rerun = await runCase(evalCase);
+      // Fresh on both sides: a cached baseline sample must not decide a rejection.
+      const rerun = await runCase(evalCase, true);
       result = rerun.regressed
         ? { ...result, reason: `${result.reason} (confirmed on re-run)` }
         : { ...rerun, reason: `${rerun.reason} (first-run regression not reproduced)` };

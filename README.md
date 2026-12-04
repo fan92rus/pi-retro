@@ -56,7 +56,7 @@ The revert commit enters git history so future `/retro` runs won't oscillate bac
 | `/retro setup` | Interactive in-`pi` setup wizard for harness repo, optional external git remote, Proposer & Judge models, config, and `AGENTS.md` symlink |
 | `/retro dry-run` | Run Collect → Propose → Judge without committing or advancing the session cursor |
 | `/retro bench [sha]` | Run the lightweight policy + friction replay benchmark in `harness/evals/` (or A/B compare `HEAD` against commit `<sha>`) |
-| `/retro status` | Show harness repo path, proposer/judge models, limits, eval counts, last run timestamp, and last 5 harness commits |
+| `/retro status` | Show harness repo path, proposer/judge models, limits, eval counts, last run timestamp, **payback** (retro token spend vs. friction/session and real tokens/session trend, first vs. last runs), and last 5 harness commits |
 | `/retro revert <sha>` | Run `git revert --no-edit <sha>` in the harness repo and reload `pi` |
 | `/retro discard` | Drop the saved checkpoint of an interrupted run (next `/retro` starts fresh) |
 | `/retro reset` | Clear the session cursor (`lastRunIso` + processed map) and any checkpoint so the next `/retro` re-scans **all** sessions. Harness history (adopted commits + `DECISIONS.md`) is preserved, so anti-oscillation stays intact. |
@@ -110,6 +110,7 @@ flowchart TD
 - The extension (`extension/`) is an immutable control plane and never edits itself.
 - All edits are strictly path-checked inside `harness/` (no `..`, absolute paths, `.git`, symlink escapes, editing `evals/`, or deleting `DECISIONS.md`).
 - `~/.pi/agent/auth.json` is never placed in git.
+- Benchmark runs (`/retro bench`, batch gate) use throwaway temp workspaces but are **not network-isolated**: the headless `pi` can reach the internet. Restrict egress yourself if that matters.
 - Judge failures (network errors, malformed JSON, unsafe paths) **fail closed** — proposals are skipped and never auto-adopted.
 
 ## Documentation

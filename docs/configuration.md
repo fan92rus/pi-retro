@@ -65,7 +65,7 @@ You can override the config file path with the `PI_RETRO_CONFIG` environment var
 | Field | Required | Default | Description |
 |---|---|---|---|
 | `enabled` | No | `true` | Run the end-of-run batch A/B benchmark gate whenever `harness/evals/*.json` cases exist. |
-| `maxCasesPerRun` | No | `10` | Maximum eval cases selected per benchmark run (`0` = unlimited). |
+| `maxCasesPerRun` | No | `10` | Maximum eval cases per benchmark gate (`0` = unlimited). Batches touching `AGENTS.md` or adding a file get the full gate up to this cap; scoped edits run only the cases targeting the changed paths plus a 2-case rotation sample. Cases that passed on both sides 5 runs in a row move to the back of the rotation. Baseline responses are cached in `<stateFile>.bench.json` while the harness tree is unchanged; a suspected regression is always re-run fresh on both sides. |
 | `autoCaptureFriction` | No | `true` | When a staged proposal passes and is committed, distill a scrubbed counterfactual friction eval into `harness/evals/`. |
 | `maxFrictionSamples` | No | `20` | FIFO cap on auto-captured friction eval files in `harness/evals/` (`0` = unlimited). |
 | `piCommand` | No | `"pi"` | CLI executable invoked to run real headless `pi --no-session -p ...` benchmark cases. |
@@ -88,7 +88,7 @@ You can override the config file path with the `PI_RETRO_CONFIG` environment var
 
 ### Validation Rules
 
-- **Independent Proposer & Judge**: `proposer` and `judge` may use the same `provider` + `model` — each call is an independent, stateless request with its own system prompt. Using a different model for `judge` is optional for stronger independence.
+- **Independent Proposer & Judge**: `proposer` and `judge` may use the same `provider` + `model` — each call is an independent, stateless request with its own system prompt. A different `judge` model helps independence, but only pick one that is at least as strong — never downgrade the judge for diversity.
 - **Tilde Expansion**: `harnessRepo`, `sessionsDir`, and `stateFile` all expand leading `~/` to your home directory.
 
 ---

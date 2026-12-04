@@ -46,9 +46,22 @@ export interface RetroConfig {
   benchmark: BenchmarkConfig;
 }
 
+/** One completed /retro: what it cost and the friction it saw in the sessions it scanned. */
+export interface RetroRunRecord {
+  at: string;
+  sessions: number;
+  frictionTurns: number;
+  /** Real provider tokens of the scanned sessions. */
+  sessionTokens: number;
+  /** Proposer/judge (estimated) + benchmark (real) tokens spent by this retro. */
+  retroTokens: number;
+  adopted: number;
+}
+
 export interface RetroState {
   lastRunIso: string | null;
   processedSessions: Record<string, number>;
+  runs?: RetroRunRecord[];
 }
 
 export const DEFAULT_CONFIG_PATH = "~/.pi/agent/pi-retro.json";
@@ -379,7 +392,12 @@ export function loadState(stateFile: string): RetroState {
         }
       }
     }
-    return { lastRunIso, processedSessions };
+    const runs = Array.isArray(parsed.runs)
+      ? (parsed.runs.filter(
+          (r) => isRecord(r) && typeof r.at === "string" && typeof r.sessions === "number",
+        ) as unknown as RetroRunRecord[])
+      : [];
+    return { lastRunIso, processedSessions, runs };
   } catch {
     return { lastRunIso: null, processedSessions: {} };
   }

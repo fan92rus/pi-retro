@@ -6,7 +6,7 @@ Create `~/.pi/agent/pi-retro.json` following [docs/configuration.md](./configura
 
 ## Can proposer and judge be the same model?
 
-Yes. Proposer and Judge are independent, stateless API calls (separate instances with their own system prompts), so the same `provider`/`model` may be configured for both. Using a different model for the judge is still a reasonable choice for stronger independence, but it is not required.
+Yes. Proposer and Judge are independent, stateless API calls (separate instances with their own system prompts), so the same `provider`/`model` may be configured for both. A different judge model helps (fewer shared blind spots), but only if it is at least as strong as the proposer — never weaken the judge for diversity.
 
 ## `LLM request failed ... HTTP 401` (no API key provided)
 

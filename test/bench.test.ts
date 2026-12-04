@@ -187,12 +187,20 @@ const payload = {
   hasAuth: fs.existsSync(path.join(agentDir, "auth.json")),
 };
 fs.writeFileSync(${JSON.stringify(recordFile)}, JSON.stringify(payload));
+const sessionDir = process.argv[process.argv.indexOf("--session-dir") + 1];
+fs.mkdirSync(sessionDir, { recursive: true });
+fs.writeFileSync(path.join(sessionDir, "s.jsonl"), [
+  JSON.stringify({ type: "session", id: "s" }),
+  JSON.stringify({ type: "message", id: "a", parentId: null, message: { role: "assistant", content: "x", usage: { totalTokens: 1234 } } }),
+].join("\\n"));
 process.stdout.write("targeted parser test output\\n");
 `,
       { encoding: "utf8", mode: 0o755 },
     );
 
+    const usage = { tokens: 0 };
     const runner = createPiCliRunner({
+      usage,
       piCommand: fakePi,
       timeoutMs: 10_000,
       sourceAgentDir: fakeSourceAgent,
@@ -220,8 +228,11 @@ process.stdout.write("targeted parser test output\\n");
       hasExt: boolean;
       hasAuth: boolean;
     };
+    assert.equal(usage.tokens, 1234, "real usage is read from the throwaway session");
+    assert.equal(recorded.args[1], path.join(recorded.agentDir, "sessions"));
     assert.deepEqual(recorded.args, [
-      "--no-session",
+      "--session-dir",
+      recorded.args[1],
       "--provider",
       "anthropic",
       "--model",

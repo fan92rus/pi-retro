@@ -45,6 +45,7 @@ import {
   type RetroRunResult,
   type RetroStreamEvent,
 } from "./retro.ts";
+import { formatPayback } from "./roi.ts";
 import { countSessions } from "./sessions.ts";
 import {
   DEFAULT_HARNESS_REPO,
@@ -459,6 +460,7 @@ export async function handleRetroCommand(
         `Limits: max ${sessionsCap} sessions/run | AGENTS.md budget: ${config.maxAgentsMdTokens} est. tokens | history check: last ${config.maxHistoryCheckSessions} sessions`,
         `Benchmark: ${config.benchmark.enabled ? "enabled" : "disabled"} (${evals.length} eval(s): ${manualEvals} policy, ${autoFrictionEvals}/${frictionCap} auto-friction | cap: ${benchCasesCap}/run | runner: ${config.benchmark.piCommand})`,
         `Last run: ${state.lastRunIso ?? "never"}`,
+        formatPayback(state.runs ?? []),
         `Interrupted run: ${checkpoint ? `${checkpoint.pending.length}/${checkpoint.totalProposals} proposal(s) pending — /retro resumes, /retro discard drops` : "none"}`,
         "Recent harness commits:",
         ...commitLines,
@@ -576,7 +578,7 @@ export async function handleRetroCommand(
     const hadCheckpoint = loadCheckpoint(config.stateFile) !== null;
     const tracked = Object.keys(previous.processedSessions).length;
     const sessionCount = countSessions(config.sessionsDir);
-    saveState(config.stateFile, { lastRunIso: null, processedSessions: {} });
+    saveState(config.stateFile, { lastRunIso: null, processedSessions: {}, runs: previous.runs });
     clearCheckpoint(config.stateFile);
     ctx.ui.notify(
       [

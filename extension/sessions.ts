@@ -19,6 +19,8 @@ export interface NormalizedMessage {
   isError: boolean;
   aborted: boolean;
   timestamp?: string;
+  /** Provider-reported `usage.totalTokens` for this message (0 if absent). */
+  tokens: number;
 }
 
 export interface FrictionSignal {
@@ -45,6 +47,8 @@ export interface SessionDigest {
   cwd?: string;
   timestamp?: string;
   turnCount: number;
+  /** Real provider token usage summed over the active branch (0 if the session has none). */
+  totalTokens?: number;
   toolErrorCount: number;
   frictionSignals: FrictionSignal[];
   frictionSnapshots?: FrictionSnapshot[];
@@ -74,6 +78,7 @@ interface RawEntry {
     isError?: boolean;
     stopReason?: string;
     errorMessage?: string;
+    usage?: { totalTokens?: unknown };
   };
   role?: string;
   content?: unknown;
@@ -224,6 +229,8 @@ export function parseSessionJsonl(
       isError: Boolean(msg.isError),
       aborted,
       timestamp: entry.timestamp,
+      tokens:
+        typeof entry.message?.usage?.totalTokens === "number" ? entry.message.usage.totalTokens : 0,
     });
   }
 
@@ -334,6 +341,7 @@ export function buildSessionDigest(
     cwd: header.cwd ? scrubSecrets(header.cwd) : undefined,
     timestamp: header.timestamp,
     turnCount: messages.length,
+    totalTokens: messages.reduce((sum, m) => sum + m.tokens, 0),
     toolErrorCount,
     frictionSignals,
     frictionSnapshots,
@@ -361,6 +369,21 @@ function listJsonlFiles(dir: string): string[] {
     }
   }
   return results.sort();
+}
+
+/** Real token usage summed over every session file under `dir` (top-level + one level). */
+export function sumSessionTokens(dir: string): number {
+  let total = 0;
+  for (const file of listJsonlFiles(dir)) {
+    try {
+      for (const m of parseSessionJsonl(fs.readFileSync(file, "utf8")).messages) {
+        total += m.tokens;
+      }
+    } catch {
+      // unreadable session file: usage is best-effort
+    }
+  }
+  return total;
 }
 
 /** Number of session files pi-retro would scan (top-level + one project level). */

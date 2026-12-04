@@ -8,10 +8,15 @@ import {
 } from "./git.ts";
 import {
   applyVirtualEdit,
+  benchTier,
   buildFrictionEvalFromProposal,
+  hashBenchTree,
+  loadBenchState,
   loadEvalCases,
   runBenchmarkCompare,
+  saveBenchState,
   selectEvalCases,
+  updateCaseStats,
   writeAndPruneFrictionEval,
   type HarnessRunner,
 } from "./bench.ts";
@@ -120,6 +125,8 @@ export interface RetroStreamEvent {
   kind: "reset" | "thinking" | "text";
   delta: string;
 }
+
+const MAX_LEDGER_RUNS = 100;
 
 export interface RetroRunOptions {
   dryRun?: boolean;
@@ -285,7 +292,20 @@ export async function runRetro(
   options: RetroRunOptions = {},
 ): Promise<RetroRunResult> {
   const dryRun = Boolean(options.dryRun);
-  const llm = options.llm ?? createFetchLlmClient(fetch, options.authResolver);
+  const rawLlm = options.llm ?? createFetchLlmClient(fetch, options.authResolver);
+  // ponytail: chars/4 estimate for proposer/judge calls (providers report usage differently); benchmark runs add real usage.
+  const usage = { tokens: 0 };
+  const llm: LlmClient = {
+    async complete(model, prompt, sig, onToken) {
+      let streamed = 0;
+      const out = await rawLlm.complete(model, prompt, sig, (ev) => {
+        if (ev.kind === "thinking") streamed += ev.delta.length;
+        onToken?.(ev);
+      });
+      usage.tokens += estimateTokens(prompt.system + prompt.user + out) + Math.ceil(streamed / 4);
+      return out;
+    },
+  };
   const signal = options.signal;
   const throwIfAborted = () => signal?.throwIfAborted();
 
@@ -883,13 +903,23 @@ export async function runRetro(
     if (config.benchmark.enabled) {
       const allEvals = loadEvalCases(config.harnessRepo);
       if (allEvals.length > 0) {
+        const benchState = loadBenchState(config.stateFile);
+        const baselineHash = hashBenchTree(baselineTree);
+        if (benchState.baselineTreeHash !== baselineHash) {
+          benchState.baselineTreeHash = baselineHash;
+          benchState.baselines = {};
+        }
+        const tier = benchTier(stagedAdopted.map((s) => s.proposal));
         const selectedEvals = selectEvalCases(allEvals, {
           maxCases: config.benchmark.maxCasesPerRun,
           targetPaths: stagedAdopted.map((s) => s.proposal.path),
+          tier,
+          stats: benchState.cases,
         });
+        const candidateResponses: Record<string, string> = {};
         emit({
           phase: "bench",
-          label: `benchmarking candidate harness (${stagedAdopted.length} change(s), ${selectedEvals.length} eval(s))`,
+          label: `benchmarking candidate harness (${stagedAdopted.length} change(s), ${selectedEvals.length} eval(s), ${tier})`,
           step: 2 + 2 * totalProposals,
           totalSteps,
           remainingCalls: 0,
@@ -910,8 +940,18 @@ export async function runRetro(
             judgeModel: config.judge,
             llm,
             signal,
+            baselineCache: benchState.baselines,
+            candidateResponses,
+            usage,
           });
           benchmarkSummary = bench.summary;
+          updateCaseStats(benchState, bench.results, nowIso);
+          // Once committed, the candidate tree is the next run's baseline: its responses are free baselines then.
+          if (bench.passed && !dryRun) {
+            benchState.baselineTreeHash = hashBenchTree(candidateTree);
+            benchState.baselines = candidateResponses;
+          }
+          saveBenchState(config.stateFile, benchState);
           if (!bench.passed) {
             batchAllowed = false;
             const regressedIds = bench.results
@@ -1062,6 +1102,17 @@ export async function runRetro(
     saveState(config.stateFile, {
       lastRunIso: nowIso,
       processedSessions: processedMap,
+      runs: [
+        ...(state.runs ?? []),
+        {
+          at: nowIso,
+          sessions: digests.length,
+          frictionTurns: digests.reduce((n, d) => n + d.frictionSignals.length, 0),
+          sessionTokens: digests.reduce((n, d) => n + (d.totalTokens ?? 0), 0),
+          retroTokens: usage.tokens,
+          adopted: adopted.length,
+        },
+      ].slice(-MAX_LEDGER_RUNS),
     });
     clearCheckpoint(config.stateFile);
   }
