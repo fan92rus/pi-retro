@@ -71,7 +71,7 @@ The revert commit enters git history so future `/retro` runs won't oscillate bac
 
 ```mermaid
 flowchart LR
-    H(("Harness<br/>v1")) -->|"/retro"| C(("Improved<br/>harness v2"))
+    H(("Harness<br/>v1")) -->|"/retro"| C(("Harness v2<br/>candidate"))
     C -->|"eval<br/>(judge + benchmark)"| D{"Does it<br/>help?"}
     D -->|"yes: v2 replaces v1"| H
     D -->|"no"| X["Discarded<br/>(logged to DECISIONS.md)"]
