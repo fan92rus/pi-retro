@@ -1,6 +1,8 @@
 # pi-retro
 
-A lean, Harness²-inspired offline improvement loop for `pi`. Normal sessions stay untouched; when you run `/retro`, a **Proposer** model analyzes scrubbed session friction against your full harness git history, and a separate **Judge** model gates every change (`adopt` or `reject`) before auto-committing and reloading `pi`.
+A lean, [Harness²](https://github.com/google-research/harness2)-inspired offline improvement loop for `pi`. Normal sessions stay untouched; when you run `/retro`, a **Proposer** analyzes scrubbed session friction against your full harness git history, and a separate **Judge** agent gates every change (`adopt` or `reject`) before auto-committing and reloading `pi`.
+
+**What sets it apart:** every change passes an independent judge *and* a real A/B benchmark gate before it lands, every decision (adopted, rejected, reverted) lives in git so the loop never oscillates back to a rejected idea, and `/retro status` shows whether the retros actually pay for themselves.
 
 ## Quickstart
 
