@@ -5,20 +5,39 @@
 ## Pipeline Overview
 
 ```mermaid
-flowchart LR
+flowchart TD
     S["Pi v3 Sessions<br/>(*.jsonl)"] --> C["1. Collect & Scrub<br/>(sessions.ts + scrub.ts)"]
-    H["Harness Git Repo<br/>(history.ts + harness.ts)"] --> I["2. Issue Spotter<br/>(Model A)"]
+    H["Harness Git Repo<br/>(history.ts + harness.ts)"] --> I["2. Issue Spotter (Model A)<br/>spot issues & save checkpoint"]
     C --> I
-    I -->|"issue list (shown to user)"| P["3. Draft one Proposal per issue<br/>(Model A)"]
-    H --> P
-    P --> G["4. Path Safety Check<br/>(harness.ts)"]
-    G --> J["5. Judge<br/>(Model B)"]
-    H --> J
-    C --> J
-    J -->|adopt| A["Atomic Commit on main<br/>(git.ts)"]
-    J -->|reject| R["Log to DECISIONS.md<br/>+ Commit"]
-    J -->|error / invalid| K["Skip (Fail-Closed)"]
-    A --> RL["ctx.reload()"]
+
+    subgraph Loop ["3. Per-Issue Loop (sequential, checkpointed)"]
+        D["Draft Proposal (Model A)<br/>against staged candidate tree"]
+        G{"Safety & Token Budget<br/>path check · AGENTS.md cap · ROI brief"}
+        J{"Independent Judge (Model B)<br/>evidence · quality · anti-oscillation · ROI"}
+        ST["Stage in Memory<br/>update candidate tree"]
+        RJ["Log to DECISIONS.md<br/>& commit rejection"]
+        SK1["Skip<br/>(Fail-Closed)"]
+
+        D --> G
+        G -->|unsafe / over budget| SK1
+        G -->|pass| J
+        J -->|adopt| ST
+        J -->|reject| RJ
+        J -->|error / invalid| SK1
+    end
+
+    I -->|"for each issue"| D
+    H -.->|"history & rules"| D
+    H -.->|"history & rules"| J
+
+    ST -->|"after loop: all staged changes"| B{"4. Batch A/B Benchmark Gate<br/>(bench.ts: headless pi HEAD vs candidate)"}
+    B -->|"pass (or no evals)"| A["5. Apply & Commit<br/>1 atomic commit per change<br/>+ auto-capture friction evals"]
+    B -->|regression| RB["Reject Whole Batch<br/>log all to DECISIONS.md"]
+    B -->|error| SK2["Skip Batch<br/>(Fail-Closed)"]
+
+    A --> RL["Save Cursor, Clear Checkpoint<br/>& ctx.reload()"]
+    RB --> SC["Save Cursor &<br/>Clear Checkpoint"]
+    SK2 --> SC
 ```
 
 ---
@@ -79,10 +98,10 @@ If the full diff log exceeds `maxHistoryChars` (default `60,000`), `loadHarnessH
 
 ## Stage 3: Issue Spotter, Proposer & Judge Contracts
 
-Implemented in `extension/retro.ts` and `extension/llm.ts`. Model A runs in **two phases**:
+Implemented in `extension/retro.ts`, `extension/prompts.ts`, `extension/roi.ts`, and `extension/llm.ts`. Model A runs in **two phases**:
 
-1. **Issue spotting** — collect a list of distinct, generalizable *problems* (with session evidence), not solutions. The count and list are shown to the user before any drafting begins, so they know what is coming.
-2. **Drafting** — for each issue, in order, draft one complete *proposal* (solution); the Judge rules on it before the next issue is drafted.
+1. **Issue spotting** — collect a list of distinct, generalizable *problems* (with session evidence), not solutions. The count and list are shown to the user and saved to the checkpoint before any drafting begins, so they know what is coming and can stop/resume with `Esc`.
+2. **Drafting & Judging** — for each issue, in order, draft one complete *proposal* (solution) against the staged candidate tree; path safety, the `AGENTS.md` token budget, and the historical-savings ROI brief are evaluated; then the Judge rules on it before the next issue is drafted. Judge-adopted proposals are staged in memory (for the end-of-run batch benchmark), while rejections are committed immediately to `DECISIONS.md`.
 
 ### Issue Spotter (Model A, phase 1) Output Schema
 
@@ -151,13 +170,13 @@ Implemented in `extension/harness.ts`, `extension/git.ts`, and `extension/index.
 Every proposed file path is validated before touching disk:
 - Must be a non-empty relative path (rejects `/...`, `~/...`, drive letters, null bytes).
 - Rejects `.` and `..` path traversal segments.
-- Rejects any path targeting `.git`.
+- Rejects any path targeting `.git` or protected `evals/` (`isProtectedEvalPath`).
 - Resolves symlinks on the deepest existing ancestor to prevent symlink escapes outside `harnessRepo`.
 - Refuses deletion (`content: null`) of `DECISIONS.md`.
 
 ### Atomic Commit Format
 
-Each adopted proposal is committed individually on `main`:
+Each adopted proposal (once it passes the optional end-of-run batch benchmark gate) is committed individually on `main`:
 
 ```text
 retro(<action>): <title>
@@ -166,6 +185,7 @@ Component: <path>
 Action: <action>
 Proposer: <proposer.model>
 Judge: <judge.model> (verdict: adopt)
+Benchmark: <optional batch benchmark summary>
 
 Rationale:
 <rationale>
@@ -195,7 +215,7 @@ Judge-adopted proposals are staged in memory during the proposal loop (so subseq
 - **Real headless `pi` execution (`createPiCliRunner`)**: Materializes each harness tree (`AGENTS.md`, `skills/`, `prompts/`, `extensions/`, helper scripts) into an isolated temp `PI_CODING_AGENT_DIR` (with `auth.json` / `models.json` / `settings.json` copied from the user's agent dir) and runs `pi --no-session -p <prompt>` inside a fresh ephemeral temp workspace with full tools enabled.
 - **Deterministic checks** (`mustInclude` / `mustNotInclude`) run with zero extra LLM calls.
 - **Blinded A/B judging** compares baseline vs. candidate responses using deterministic order-swapping (`shouldSwapOrder`) to reduce position bias.
-- **Whole-batch regression gating**: Any regression rejects the whole staged batch (nothing committed) and logs the failure to `DECISIONS.md`; benchmark/CLI errors fail closed (skip). When the batch passes, each proposal is committed individually as an atomic commit with a `Benchmark:` trailer.
+- **Whole-batch regression gating**: A regression that a fresh re-run reproduces rejects the whole staged batch (nothing committed) and logs only the aggregate score to `DECISIONS.md` (per-case judge reasons are shown to the user, never fed back to the proposer; `evals/` diffs are excluded from proposer history); benchmark/CLI errors fail closed (skip). When the batch passes, each proposal is committed individually as an atomic commit with a `Benchmark:` trailer.
 - **Auto-captured friction evals**: When `benchmark.autoCaptureFriction` is enabled, adopted proposals distill a scrubbed counterfactual eval case into `harness/evals/` (protected from proposal edits) with FIFO pruning capped by `maxFrictionSamples`.
 
 ---

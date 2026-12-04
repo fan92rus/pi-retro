@@ -75,6 +75,7 @@ export interface BenchmarkCaseCompareResult {
   candidatePass: boolean;
   winner: "baseline" | "candidate" | "tie";
   regressed: boolean;
+  improved: boolean;
   reason: string;
 }
 
@@ -256,40 +257,6 @@ export function applyVirtualEdit(
   }
   next.sort((a, b) => a.path.localeCompare(b.path));
   return next;
-}
-
-export function buildHarnessSystemPrompt(tree: HarnessFile[], focusPath?: string): string {
-  const sections: string[] = [
-    "You are an AI coding assistant operating under the following harness instructions. Follow them carefully and concisely in your next response.",
-  ];
-
-  const agents = tree.find((f) => f.path === "AGENTS.md");
-  if (agents && agents.content.trim().length > 0) {
-    sections.push("", "=== AGENTS.md ===", agents.content.trim());
-  }
-
-  if (focusPath && focusPath !== "AGENTS.md" && focusPath !== "DECISIONS.md") {
-    const focused = tree.find((f) => f.path === focusPath);
-    if (focused && focused.content.trim().length > 0) {
-      sections.push("", `=== ${focused.path} ===`, focused.content.trim());
-    }
-  }
-
-  const otherSkillsOrPrompts = tree
-    .filter(
-      (f) =>
-        f.path !== "AGENTS.md" &&
-        f.path !== "DECISIONS.md" &&
-        f.path !== focusPath &&
-        (f.path.startsWith("skills/") || f.path.startsWith("prompts/")),
-    )
-    .map((f) => f.path);
-
-  if (otherSkillsOrPrompts.length > 0) {
-    sections.push("", `Available harness skills/prompts: ${otherSkillsOrPrompts.join(", ")}`);
-  }
-
-  return sections.join("\n");
 }
 
 function buildEvalUserPrompt(evalCase: BenchEvalCase): string {
@@ -598,6 +565,8 @@ export function createPiCliRunner(options: PiCliRunnerOptions = {}): HarnessRunn
             ...process.env,
             PI_CODING_AGENT_DIR: agentDir,
             PI_RETRO_HARNESS_DIR: agentDir,
+            // Keep any model download an eval triggers inside the throwaway workspace, not ~/.cache.
+            HF_HOME: path.join(workspaceDir, ".hf"),
           },
           signal,
         });
@@ -652,7 +621,7 @@ export async function runBenchmarkCompare(params: {
   let regressions = 0;
   let improvements = 0;
 
-  for (const { evalCase } of params.evalCases) {
+  const runCase = async (evalCase: BenchEvalCase): Promise<BenchmarkCaseCompareResult> => {
     params.signal?.throwIfAborted();
     const userPrompt = buildEvalUserPrompt(evalCase);
 
@@ -721,20 +690,26 @@ export async function runBenchmarkCompare(params: {
       (!basePass && candPass) ||
       (evalCase.kind === "friction" && winner === "candidate" && !regressed);
 
+    return { id: evalCase.id, kind: evalCase.kind, baselinePass: basePass, candidatePass: candPass, winner, regressed, improved, reason };
+  };
+
+  for (const { evalCase } of params.evalCases) {
+    let result = await runCase(evalCase);
+    // One noisy run/judge call must not sink a batch: a regression counts only if a fresh re-run reproduces it.
+    if (result.regressed) {
+      const rerun = await runCase(evalCase);
+      result = rerun.regressed
+        ? { ...result, reason: `${result.reason} (confirmed on re-run)` }
+        : { ...rerun, reason: `${rerun.reason} (first-run regression not reproduced)` };
+    }
+    const { baselinePass: basePass, candidatePass: candPass, regressed, improved } = result;
+
     if (basePass) baselinePassed += 1;
     if (candPass) candidatePassed += 1;
     if (regressed) regressions += 1;
     if (improved) improvements += 1;
 
-    results.push({
-      id: evalCase.id,
-      kind: evalCase.kind,
-      baselinePass: basePass,
-      candidatePass: candPass,
-      winner,
-      regressed,
-      reason,
-    });
+    results.push(result);
   }
 
   const delta = candidatePassed - baselinePassed;
@@ -889,6 +864,7 @@ export function buildFrictionEvalFromProposal(
   proposal: { id: string; path: string; title: string; evidence: string[] },
   digests: SessionDigest[],
   nowIso: string,
+  existing: BenchEvalCase[] = [],
 ): BenchEvalCase | null {
   if (digests.length === 0) {
     return null;
@@ -908,12 +884,18 @@ export function buildFrictionEvalFromProposal(
     return null;
   }
 
+  // One friction moment backs at most one eval, across runs and within a run.
+  const usedContexts = new Set(existing.filter((e) => e.context).map((e) => JSON.stringify(e.context)));
   let bestSnapshot: FrictionSnapshot | null = null;
   let bestScore = -1;
 
   for (const digest of pool) {
     for (const snap of digest.frictionSnapshots ?? []) {
-      if (snap.context.length === 0) {
+      if (snap.context.length === 0 || usedContexts.has(JSON.stringify(snap.context))) {
+        continue;
+      }
+      // Exit 143 = SIGTERM from a timeout/kill: says nothing about agent behavior.
+      if (snap.kind === "tool_error" && /\bcode 143\b/.test(snap.detail)) {
         continue;
       }
       let score = FRICTION_PRIORITY[snap.kind] ?? 1;

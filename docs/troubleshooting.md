@@ -17,13 +17,13 @@ Models picked from pi's `/model` list authenticate through pi's own credential r
 
 ## `pi-retro stopped — progress saved` (after pressing Esc)
 
-The run was aborted and a checkpoint was written next to the state file (`pi-retro-checkpoint.json`). Already-judged proposals stay committed; pending ones are kept. Run `/retro` to resume where you left off, or `/retro discard` to drop the checkpoint. The session cursor only advances when a run completes, so no sessions are lost. Aborting during the proposer call leaves no checkpoint (nothing was decided yet).
+The run was aborted and a checkpoint was written next to the state file (`pi-retro-checkpoint.json`). Already-rejected proposals stay committed to `DECISIONS.md`; Judge-adopted proposals are preserved in the checkpoint's staged list until the run completes and passes the end-of-run batch benchmark. Run `/retro` to resume where you left off, or `/retro discard` to drop the checkpoint. The session cursor only advances when a run completes, so no sessions are lost. Aborting during the initial issue-spotting call leaves no checkpoint (nothing was decided yet).
 
 ## `pi-retro: no new sessions since last run.`
 
 `pi-retro` only scans `.jsonl` files modified after `lastRunIso` (and whose `mtime` changed since `processedSessions` in `stateFile`).
 - Check that `sessionsDir` points to your actual Pi sessions directory (`~/.pi/agent/sessions`).
-- To re-scan previous sessions, remove `stateFile` (`~/.pi/agent/pi-retro-state.json`) and run `/retro dry-run`.
+- To re-scan all previous sessions while preserving harness history, run `/retro reset` (or remove `stateFile` and run `/retro dry-run`).
 
 ## Proposals are skipped with `Judge failed (fail-closed)`
 
@@ -34,7 +34,13 @@ By design, `pi-retro` never auto-adopts a proposal if the Judge fails. Common ca
 
 ## Proposals are skipped with `Unsafe path rejected`
 
-The Proposer tried to edit a file outside `harnessRepo` (such as `../extension/index.ts`, an absolute path, or `.git/`). This is expected fail-closed behavior protecting the immutable control plane.
+The Proposer tried to edit a file outside `harnessRepo` (such as `../extension/index.ts`, an absolute path, or `.git/`), modify protected `evals/` files, or delete `DECISIONS.md`. This is expected fail-closed behavior protecting the immutable control plane and evaluation suite.
+
+## Staged batch rejected (`Benchmark regression`) or skipped (`Benchmark failed (fail-closed)`)
+
+When `benchmark.enabled` is `true` and `harness/evals/*.json` cases exist, `/retro` benchmarks all Judge-adopted changes together in a real headless `pi` run before committing:
+- **`Benchmark regression`**: at least one eval regressed compared to `HEAD`, so the whole staged batch is rejected and logged to `DECISIONS.md` (nothing is applied). Run `/retro bench` to inspect the eval suite.
+- **`Benchmark failed (fail-closed)`**: invoking headless `pi` or judging the A/B outputs failed (e.g., `pi` is not on `PATH` or timed out), so the batch is safely skipped. Check `benchmark.piCommand` and `benchmark.timeoutMs` in `~/.pi/agent/pi-retro.json`, or set `"benchmark": { "enabled": false }` to disable the gate.
 
 ## Skills or prompts in `harness/` are not discovered by `pi`
 

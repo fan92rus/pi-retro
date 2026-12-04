@@ -25,6 +25,7 @@ import { handleRetroCommand, type PiCommandContext } from "../extension/index.ts
 import type { LlmClient, LlmPrompt } from "../extension/llm.ts";
 import { runRetro } from "../extension/retro.ts";
 import { collectSessions } from "../extension/sessions.ts";
+import { loadHarnessHistory } from "../extension/history.ts";
 
 function setupBenchFixture(overrides?: Partial<Record<string, unknown>>): {
   rootDir: string;
@@ -494,8 +495,8 @@ test("runRetro runs batch benchmark ONCE at end of run and blocks whole batch on
     };
 
     const result = await runRetro(fx.config, { llm, benchmarkRunner });
-    // 1 eval case * 2 (baseline + candidate) = 2 runner calls total (not 4!)
-    assert.equal(runnerCalls, 2);
+    // Batch benchmarked once: 1 case * 2 (baseline + candidate), plus one confirm re-run of the regressed case
+    assert.equal(runnerCalls, 4);
     assert.equal(result.adopted.length, 0);
     assert.equal(result.rejected.length, 2);
     assert.match(result.rejected[0]!.reason, /Benchmark regression/i);
@@ -504,6 +505,10 @@ test("runRetro runs batch benchmark ONCE at end of run and blocks whole batch on
     assert.equal(fs.existsSync(path.join(fx.harnessRepo, "skills", "helper.md")), false);
     const decisions = fs.readFileSync(path.join(fx.harnessRepo, "DECISIONS.md"), "utf8");
     assert.match(decisions, /Benchmark regression/i);
+    // Per-case judge detail reaches the user, but never the proposer-visible history
+    assert.match(result.rejected[0]!.reason, /keep-concise: .*confirmed on re-run/);
+    const history = loadHarnessHistory(fx.harnessRepo);
+    assert.doesNotMatch(history.decisions + history.gitHistory, /keep-concise|mustInclude/);
   } finally {
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }
@@ -671,4 +676,54 @@ test("/retro bench and /retro bench <sha> run single and comparative benchmarks"
   } finally {
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }
+});
+
+test("buildFrictionEvalFromProposal skips already-used contexts and exit-143 kills", () => {
+  const ctxA = [{ role: "user" as const, text: "download the model" }];
+  const ctxB = [{ role: "user" as const, text: "fix the config" }];
+  const ctxC = [{ role: "user" as const, text: "run the long job" }];
+  const digest = {
+    sessionId: "s1", filePath: "/x", mtimeMs: 0, turnCount: 3, toolErrorCount: 1,
+    frictionSignals: [], excerpts: [],
+    frictionSnapshots: [
+      { kind: "user_correction" as const, detail: "no, the other file", context: ctxA },
+      { kind: "abort" as const, detail: "aborted", context: ctxB },
+      { kind: "tool_error" as const, detail: "bash error: (no output) Command exited with code 143", context: ctxC },
+    ],
+  };
+  const prop = (id: string) => ({ id, path: "AGENTS.md", title: id, evidence: [] });
+  const now = "2026-12-04T00:00:00Z";
+
+  const first = buildFrictionEvalFromProposal(prop("p1"), [digest], now);
+  assert.deepEqual(first?.context, ctxA);
+  const second = buildFrictionEvalFromProposal(prop("p2"), [digest], now, [first!]);
+  assert.deepEqual(second?.context, ctxB);
+  // Only the exit-143 snapshot is left: never captured
+  assert.equal(buildFrictionEvalFromProposal(prop("p3"), [digest], now, [first!, second!]), null);
+});
+
+test("runBenchmarkCompare ignores a regression that a re-run does not reproduce", async () => {
+  let candidateRuns = 0;
+  const runner: HarnessRunner = {
+    async run({ tree }) {
+      if (tree.some((f) => f.path === "candidate.md")) {
+        candidateRuns += 1;
+        return candidateRuns === 1 ? "flaky answer" : "use targeted tests";
+      }
+      return "use targeted tests";
+    },
+  };
+  const evalCase = { id: "c1", kind: "policy" as const, source: "manual" as const, prompt: "p", mustInclude: ["targeted"] };
+  const bench = await runBenchmarkCompare({
+    evalCases: [{ filePath: "", relativePath: "evals/c1.json", evalCase }],
+    baselineTree: [],
+    candidateTree: [{ path: "candidate.md", content: "x" }],
+    runner,
+    judgeModel: { provider: "openai-compatible", model: "j" } as never,
+    llm: { async complete() { throw new Error("judge not needed"); } },
+  });
+  assert.equal(candidateRuns, 2);
+  assert.equal(bench.passed, true);
+  assert.equal(bench.regressions, 0);
+  assert.match(bench.results[0]!.reason, /not reproduced/);
 });

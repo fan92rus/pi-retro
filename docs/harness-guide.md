@@ -7,12 +7,13 @@ The `harness/` directory is a **standalone git repository** (with its own `.git/
 ```text
 harness/
 ├── AGENTS.md       # Core instructions, guardrails, and tool guidance
-├── DECISIONS.md    # Anti-oscillation log of Judge-rejected proposals
+├── DECISIONS.md    # Anti-oscillation log of Judge-rejected & benchmark-rejected proposals
 ├── skills/         # Reusable skills (auto-discovered by pi)
-└── prompts/        # Prompt templates (auto-discovered by pi)
+├── prompts/        # Prompt templates (auto-discovered by pi)
+└── evals/          # Protected benchmark evals & auto-captured counterfactual friction cases (*.json)
 ```
 
-Proposers are not restricted to `AGENTS.md` — they can also add, update, expand, or shrink files under `skills/`, `prompts/`, or helper scripts inside `harness/`.
+Proposers are not restricted to `AGENTS.md` — they can also add, update, expand, or shrink files under `skills/`, `prompts/`, or helper scripts inside `harness/`. The `evals/` directory is **protected**: proposals cannot edit or delete eval files (they are only managed manually or auto-captured by the benchmark gate).
 
 ## How `pi` Loads the Harness
 
@@ -41,7 +42,18 @@ git -C ~/pi-retro/harness show <sha>
 git -C ~/pi-retro/harness log -p -- AGENTS.md
 ```
 
-Inside `pi`, `/retro status` shows the last 5 harness commits at a glance.
+Inside `pi`, `/retro status` shows the last 5 harness commits and eval counts at a glance.
+
+## Benchmarking (`evals/`)
+
+Whenever `harness/evals/*.json` cases exist and `benchmark.enabled` is `true`, `/retro` runs a single end-of-run real headless `pi` A/B benchmark comparing `HEAD` against all staged proposals together before committing them. You can also run benchmarks on demand inside `pi`:
+
+```text
+/retro bench          # Evaluate current HEAD against harness/evals/*.json
+/retro bench <sha>    # A/B compare HEAD against an earlier harness commit <sha>
+```
+
+When `benchmark.autoCaptureFriction` is enabled, adopted proposals also distill a scrubbed counterfactual friction eval into `harness/evals/` (pruned FIFO up to `benchmark.maxFrictionSamples`).
 
 ## Rolling Back a Change
 

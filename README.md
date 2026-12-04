@@ -63,10 +63,47 @@ The revert commit enters git history so future `/retro` runs won't oscillate bac
 
 ## How It Works
 
-1. **Collect & Scrub** (`extension/sessions.ts`, `extension/scrub.ts`): Scans new Pi JSONL v3 sessions, walks only the active `parentId` branch, extracts friction signals (tool errors, repeated retries, user corrections, aborts), truncates excerpts, and redacts API keys, JWTs, auth headers, private keys, `.env` secrets, and local usernames.
-2. **Full History Anti-Oscillation** (`extension/history.ts`): Loads the complete git history of `harness/` (including reverts and diffs) plus `harness/DECISIONS.md` (all previously rejected proposals).
-3. **Issues → Proposals → Judge** (`extension/retro.ts`, `extension/llm.ts`): Model A first spots a list of generalizable **issues** (problems + evidence), shown to you so you know what's coming. Then, per issue, Model A drafts one **proposal** (solution: `add`/`update`/`expand`/`shrink`) and Model B independently rules on it for evidence, harness quality, oscillation risk, path safety, and token ROI — before the next issue is drafted. Uncapped by default (`maxProposalsPerRun: 0`).
-4. **Apply & Reload** (`extension/harness.ts`, `extension/git.ts`, `extension/index.ts`): Adopted proposals become individual atomic commits on `main`; rejected proposals are logged to `DECISIONS.md` and committed; `pi` reloads automatically.
+```mermaid
+flowchart TD
+    S["Pi v3 Sessions<br/>(*.jsonl)"] --> C["1. Collect & Scrub<br/>active branch · friction signals · secret redaction"]
+    H["Harness Git Repo<br/>files · full git history · DECISIONS.md"] --> I["2. Issue Spotter (Model A)<br/>spot generalizable issues & save checkpoint"]
+    C --> I
+
+    subgraph Loop ["3. Per-Issue Loop (sequential, checkpointed)"]
+        D["Draft Proposal (Model A)<br/>against staged candidate tree"]
+        G{"Safety & Token Budget<br/>path check · AGENTS.md cap · ROI brief"}
+        J{"Independent Judge (Model B)<br/>evidence · quality · anti-oscillation · ROI"}
+        ST["Stage in Memory<br/>update candidate tree"]
+        RJ["Log to DECISIONS.md<br/>& commit rejection"]
+        SK1["Skip<br/>(Fail-Closed)"]
+
+        D --> G
+        G -->|unsafe / over budget| SK1
+        G -->|pass| J
+        J -->|adopt| ST
+        J -->|reject| RJ
+        J -->|error / invalid| SK1
+    end
+
+    I -->|"for each issue"| D
+    H -.->|"history & rules"| D
+    H -.->|"history & rules"| J
+
+    ST -->|"after loop: all staged changes"| B{"4. Batch A/B Benchmark Gate<br/>real headless pi: HEAD vs candidate<br/>(when harness/evals/*.json exist)"}
+    B -->|"pass (or no evals)"| A["5. Apply & Commit<br/>1 atomic commit per change<br/>+ auto-capture friction evals"]
+    B -->|regression| RB["Reject Whole Batch<br/>log all to DECISIONS.md"]
+    B -->|error| SK2["Skip Batch<br/>(Fail-Closed)"]
+
+    A --> RL["Save Cursor, Clear Checkpoint<br/>& Reload pi"]
+    RB --> SC["Save Cursor &<br/>Clear Checkpoint"]
+    SK2 --> SC
+```
+
+1. **Collect & Scrub** (`extension/sessions.ts`, `extension/scrub.ts`): Scans new Pi JSONL v3 sessions since the last run, walks only the active `parentId` branch, extracts friction signals (tool errors, repeated retries, user corrections, aborts), truncates excerpts, and redacts API keys, JWTs, auth headers, private keys, `.env` secrets, and local usernames.
+2. **Full History Anti-Oscillation** (`extension/history.ts`): Loads the current `harness/` tree, complete git history (including reverts and diffs, with budgeted fallback), and `harness/DECISIONS.md` (all previously rejected proposals).
+3. **Issues → Draft → Safety/ROI → Judge** (`extension/retro.ts`, `extension/prompts.ts`, `extension/roi.ts`, `extension/checkpoint.ts`): Model A first spots a list of generalizable **issues** (problems + evidence), shown to you so you know what's coming. Then, per issue, Model A drafts one **proposal** (`add`/`update`/`expand`/`shrink`) against the staged candidate tree; path safety, the `AGENTS.md` token budget, and a zero-LLM historical-savings ROI brief are checked; and Model B independently rules on it. Judge-adopted proposals are **staged in memory**, rejections are committed to `DECISIONS.md`, and progress is checkpointed after each issue so `Esc` can stop and resume cleanly. Uncapped by default (`maxProposalsPerRun: 0`).
+4. **Batch A/B Benchmark Gate** (`extension/bench.ts`): When `benchmark.enabled` is true and `harness/evals/*.json` cases exist, one real headless `pi` A/B benchmark compares baseline (`HEAD`) against the full candidate harness (all staged changes together) using deterministic checks and a blinded order-swapped judge. A regression that a fresh re-run reproduces rejects the whole staged batch (only the aggregate score is logged to `DECISIONS.md`, and `evals/` is kept out of the history the proposer sees); CLI or benchmark errors fail closed (skip).
+5. **Apply, Capture Evals & Reload** (`extension/harness.ts`, `extension/git.ts`, `extension/index.ts`): Passing staged proposals become individual atomic commits on `main` (optionally auto-capturing scrubbed counterfactual friction evals into `harness/evals/`), the session cursor is saved, the checkpoint is cleared, and `pi` reloads automatically.
 
 ## Safety Boundaries
 

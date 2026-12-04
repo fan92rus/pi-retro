@@ -26,12 +26,16 @@ interface CommitSummary {
  * Parse all commit headers, bodies, and `--stat` summaries in a single `git log`
  * invocation (avoiding O(N) `git show` subprocesses on large histories).
  */
+// Eval cases (rubrics, mustNotInclude) must never reach the proposer/judge prompts.
+const EXCLUDE_EVALS = ["--", ".", ":(exclude)evals"];
+
 function parseCommitSummaries(harnessRepo: string): CommitSummary[] {
   const raw = runGit(harnessRepo, [
     "log",
     "--reverse",
     "--stat",
     `--format=${COMMIT_SEP}%H${FIELD_SEP}%aI${FIELD_SEP}%B${FIELD_SEP}`,
+    ...EXCLUDE_EVALS,
   ]);
   if (!raw.trim()) {
     return [];
@@ -113,6 +117,7 @@ export function loadHarnessHistory(
     "-p",
     "--stat",
     "--format==== COMMIT %H %aI ===%n%B",
+    ...EXCLUDE_EVALS,
   ]).trim();
 
   if (fullLog.length <= maxHistoryChars) {

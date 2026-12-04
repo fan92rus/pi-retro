@@ -917,10 +917,12 @@ export async function runRetro(
               .map((r) => `${r.id}: ${r.reason}`)
               .join("; ");
             const benchReason = `Benchmark regression (${bench.summary})${regressedIds ? ` — ${regressedIds}` : ""}`;
+            // Stored in DECISIONS.md/git, which the proposer reads: aggregate only, so it can't optimize for the judge.
+            const storedBenchReason = `Benchmark regression (${bench.summary})`;
             for (const { proposal: stagedProp, verdict: stagedVerdict } of stagedAdopted) {
               const benchVerdict: JudgeVerdict = {
                 verdict: "reject",
-                reason: benchReason,
+                reason: storedBenchReason,
                 oscillationRisk: stagedVerdict.oscillationRisk,
               };
               let decisionSha: string | null = null;
@@ -990,7 +992,12 @@ export async function runRetro(
           });
           const extraPaths: string[] = [];
           if (config.benchmark.autoCaptureFriction) {
-            const frictionEval = buildFrictionEvalFromProposal(stagedProp, digests, nowIso);
+            const frictionEval = buildFrictionEvalFromProposal(
+              stagedProp,
+              digests,
+              nowIso,
+              loadEvalCases(config.harnessRepo).map((e) => e.evalCase),
+            );
             if (frictionEval) {
               const { writtenPath, prunedPaths } = writeAndPruneFrictionEval(
                 config.harnessRepo,
