@@ -8,16 +8,28 @@
     "type": "git",
     "url": "https://github.com/lifetime42/pi-retro.git"
   },
-  "private": true,
-  "keywords": ["pi-package"],
+  "keywords": [
+    "pi-package"
+  ],
+  "files": [
+    "index.ts",
+    "extension/",
+    "harness-template/",
+    "scripts/",
+    "docs/",
+    "pi-retro.example.json"
+  ],
   "pi": {
-    "extensions": ["./index.ts"]
+    "extensions": [
+      "./index.ts"
+    ]
   },
   "scripts": {
     "setup": "node scripts/setup.ts",
     "init-harness": "node scripts/init-harness.ts",
     "test": "node --test test/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm test"
   },
   "engines": {
     "node": ">=22.18.0"
