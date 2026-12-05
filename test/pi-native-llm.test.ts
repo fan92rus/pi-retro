@@ -81,7 +81,12 @@ test("passes maxTokens, temperature and abort signal through", async () => {
 
   assert.equal(seenOptions?.maxTokens, 2048);
   assert.equal(seenOptions?.temperature, 0.1);
-  assert.equal(seenOptions?.signal, controller.signal);
+  // The signal is a deadline+caller composite, not the caller's own instance;
+  // what matters is that caller cancellation propagates into it.
+  const passedSignal = seenOptions?.signal as AbortSignal | undefined;
+  assert.ok(passedSignal instanceof AbortSignal);
+  controller.abort();
+  assert.ok(passedSignal?.aborted, "caller abort must propagate");
 });
 
 test("streams tokens via streamSimple and emits mapped events", async () => {
@@ -154,14 +159,18 @@ test("throws a readable error when the model is not in the catalog", async () =>
   );
 });
 
-test("falls back to a catalog scan by model id without piProvider", async () => {
+test("falls back to a catalog scan by model id and base url without piProvider", async () => {
   let seenProvider: string | undefined;
+  let seenModelId: string | undefined;
   const registry: PiNativeRegistryLike = {
     find: (provider, modelId) => {
       seenProvider = provider;
-      return modelId === "deepseek-v4.1-flash" ? { id: modelId } : undefined;
+      seenModelId = modelId;
+      return modelId === "DeepSeek-V4.1-Flash" ? { id: modelId } : undefined;
     },
-    getAvailable: () => [{ id: "DeepSeek-V4.1-Flash", provider: "legacy-provider" }],
+    getAvailable: () => [
+      { id: "DeepSeek-V4.1-Flash", provider: "legacy-provider", baseUrl: model.baseUrl },
+    ],
     complete: async () => ({ stopReason: "stop", content: [{ type: "text", text: "x" }] }),
   };
 
@@ -171,7 +180,176 @@ test("falls back to a catalog scan by model id without piProvider", async () => 
   const out = await client.complete(noPiProvider, prompt);
 
   assert.equal(out, "x");
+  // The catalog entry's canonical id spelling is used for find, not the config's.
   assert.equal(seenProvider, "legacy-provider");
+  assert.equal(seenModelId, "DeepSeek-V4.1-Flash");
+});
+
+test("manual baseUrl model without a catalog entry uses the fallback transport", async () => {
+  // Regression (review blocker): manual endpoints live outside pi's catalog;
+  // with a native-capable host they must still reach their configured URL.
+  const registry: PiNativeRegistryLike = {
+    find: () => undefined,
+    getAvailable: () => [{ id: "other", provider: "other" }],
+    complete: async () => {
+      throw new Error("registry.complete must not be used for manual endpoints");
+    },
+  };
+  let fallbackCalls = 0;
+  const fallback = {
+    complete: async () => {
+      fallbackCalls++;
+      return "from-fetch";
+    },
+  };
+
+  const client = createPiNativeLlmClient(registry, { sessionId: "s", fallback });
+  assert.ok(client);
+  const out = await client.complete(model, prompt);
+
+  assert.equal(out, "from-fetch");
+  assert.equal(fallbackCalls, 1);
+});
+
+test("a pinned provider miss never dispatches to another provider with the same id", async () => {
+  // Regression (review blocker): a same-id model under a DIFFERENT provider
+  // in the catalog must not receive a request pinned to piProvider.
+  let fallbackCalls = 0;
+  const registry: PiNativeRegistryLike = {
+    find: (provider) =>
+      provider === "some-other-provider" ? { id: "deepseek-v4.1-flash" } : undefined,
+    getAvailable: () => [
+      { id: "deepseek-v4.1-flash", provider: "some-other-provider", baseUrl: model.baseUrl },
+    ],
+    complete: async () => {
+      throw new Error("must not dispatch to the wrong provider");
+    },
+  };
+  const client = createPiNativeLlmClient(registry, {
+    sessionId: "s",
+    fallback: { complete: async () => { fallbackCalls++; return "fb"; } },
+  });
+  assert.ok(client);
+  const out = await client.complete(model, prompt);
+
+  assert.equal(out, "fb");
+  assert.equal(fallbackCalls, 1);
+});
+
+test("explicit apiKey and apiKeyEnv take precedence over registry credentials", async () => {
+  let seenOptions: Record<string, unknown> | undefined;
+  const registry: PiNativeRegistryLike = {
+    find: () => ({}),
+    complete: async (_model, _context, options) => {
+      seenOptions = options;
+      return { stopReason: "stop", content: [{ type: "text", text: "ok" }] };
+    },
+  };
+
+  const client = createPiNativeLlmClient(registry, { sessionId: "s" });
+  assert.ok(client);
+  await client.complete({ ...model, apiKey: "sk-explicit-1" }, prompt);
+  assert.equal(seenOptions?.apiKey, "sk-explicit-1");
+
+  process.env.PI_RETRO_TEST_KEY = "sk-from-env";
+  try {
+    await client.complete({ ...model, apiKeyEnv: "PI_RETRO_TEST_KEY" }, prompt);
+    assert.equal(seenOptions?.apiKey, "sk-from-env");
+  } finally {
+    delete process.env.PI_RETRO_TEST_KEY;
+  }
+});
+
+test("native calls abort at the configured deadline and on caller cancellation", async () => {
+  const seenSignals: Array<AbortSignal | undefined> = [];
+  const registry: PiNativeRegistryLike = {
+    find: () => ({}),
+    complete: async (_model, _context, options) => {
+      const sig = options?.signal as AbortSignal | undefined;
+      seenSignals.push(sig);
+      await new Promise((_, reject) => {
+        sig?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+      return { stopReason: "stop", content: [] };
+    },
+  };
+
+  const client = createPiNativeLlmClient(registry, { sessionId: "s" });
+  assert.ok(client);
+
+  // Configured deadline fires even without caller cancellation.
+  // Keep the event loop alive until the deadline: AbortSignal.timeout's
+  // timer is unref'd and would not by itself.
+  const keepAlive = setTimeout(() => {}, 5_000);
+  try {
+    await assert.rejects(
+      () => client.complete({ ...model, timeoutMs: 50 }, prompt),
+      /aborted/,
+    );
+  } finally {
+    clearTimeout(keepAlive);
+  }
+  assert.ok(seenSignals[0]?.aborted, "deadline signal must be aborted");
+
+  // Caller cancellation is honored.
+  const controller = new AbortController();
+  const pending = client.complete({ ...model, timeoutMs: 60_000 }, prompt, controller.signal);
+  controller.abort();
+  await assert.rejects(() => pending, /aborted/);
+});
+
+test("provider error messages are scrubbed of credentials", async () => {
+  const registry: PiNativeRegistryLike = {
+    find: () => ({}),
+    complete: async () => ({
+      stopReason: "error",
+      errorMessage: "HTTP 401 invalid key: Bearer sk-super-secret-value-123456",
+      content: [],
+    }),
+  };
+
+  const client = createPiNativeLlmClient(registry, { sessionId: "s" });
+  assert.ok(client);
+  await assert.rejects(
+    () => client.complete(model, prompt),
+    (err: Error) => {
+      assert.ok(!err.message.includes("sk-super-secret-value-123456"), "key leaked");
+      assert.ok(err.message.includes("[REDACTED_TOKEN]"), "not scrubbed");
+      return true;
+    },
+  );
+});
+
+test("user messages carry a timestamp (pi-ai UserMessage shape)", async () => {
+  let seenContext: unknown;
+  const registry: PiNativeRegistryLike = {
+    find: () => ({}),
+    complete: async (_model, context) => {
+      seenContext = context;
+      return { stopReason: "stop", content: [{ type: "text", text: "ok" }] };
+    },
+  };
+
+  const client = createPiNativeLlmClient(registry, { sessionId: "s" });
+  assert.ok(client);
+  await client.complete(model, prompt);
+
+  const ctx = seenContext as { messages?: Array<{ role?: string; timestamp?: number }> };
+  assert.equal(typeof ctx.messages?.[0]?.timestamp, "number");
+});
+
+test("aborted results reject instead of returning partial text", async () => {
+  const registry: PiNativeRegistryLike = {
+    find: () => ({}),
+    complete: async () => ({
+      stopReason: "aborted",
+      content: [{ type: "text", text: "partial" }],
+    }),
+  };
+
+  const client = createPiNativeLlmClient(registry, { sessionId: "s" });
+  assert.ok(client);
+  await assert.rejects(() => client.complete(model, prompt), /aborted/);
 });
 
 test("generates a stable session id per client when none is given", async () => {

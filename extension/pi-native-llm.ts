@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { ModelConfig } from "./config.ts";
-import type { LlmClient, LlmPrompt, LlmStreamEvent } from "./llm.ts";
+import {
+  DEFAULT_LLM_TIMEOUT_MS,
+  resolveApiKey,
+  type LlmClient,
+  type LlmPrompt,
+  type LlmStreamEvent,
+} from "./llm.ts";
+import { scrubSecrets } from "./scrub.ts";
 
 /**
  * Native pi LLM client: routes proposer/judge calls through pi's own
@@ -11,7 +18,9 @@ import type { LlmClient, LlmPrompt, LlmStreamEvent } from "./llm.ts";
  *
  * Deliberately structural: pi-retro stays free of pi package imports and
  * keeps working against older hosts that lack `complete`/`streamSimple`
- * (callers then fall back to the fetch client).
+ * (callers then fall back to the fetch client). Models that are not in
+ * pi's catalog (manual baseUrl endpoints) are delegated to the caller's
+ * fallback transport, preserving the raw-fetch behavior for them.
  */
 
 interface PiContentPart {
@@ -20,7 +29,7 @@ interface PiContentPart {
 }
 
 interface PiAssistantMessageLike {
-  content?: PiContentPart[];
+  content?: PiContentPart[] | null;
   stopReason?: string;
   errorMessage?: string;
 }
@@ -37,6 +46,7 @@ interface PiEventStreamLike extends AsyncIterable<PiStreamEventLike> {
 interface PiCatalogEntryLike {
   id?: string;
   provider?: string;
+  baseUrl?: string;
 }
 
 export interface PiNativeRegistryLike {
@@ -61,6 +71,11 @@ export interface PiNativeClientOptions {
    * Defaults to a fresh random UUID per client instance.
    */
   sessionId?: string;
+  /**
+   * Transport used when the configured model is not registered in pi's
+   * catalog (manual baseUrl endpoints). Without it, such configs throw.
+   */
+  fallback?: LlmClient;
 }
 
 /** Returns undefined when the host lacks the native path — callers fall back. */
@@ -81,50 +96,73 @@ export function createPiNativeLlmClient(
       ? options.sessionId
       : randomUUID();
 
+  class ModelNotRegistered extends Error {}
+
   const resolveModel = (model: ModelConfig): unknown => {
     const providerId = model.piProvider?.trim();
     if (providerId) {
+      // A pinned provider is explicit intent: never cross to another
+      // provider with a same-id model, even if the catalog has one.
       const found = registry.find!(providerId, model.model);
       if (found) {
         return found;
       }
+      throw new ModelNotRegistered();
     }
     if (typeof registry.getAvailable === "function") {
-      // Configs written before piProvider existed: match the catalog by model id.
-      const target = model.model.toLowerCase();
+      // Configs written before piProvider existed: match the catalog by
+      // model id AND base URL (same rule as the auth resolver), then look
+      // up with the catalog's canonical id spelling.
+      const targetBase = model.baseUrl.replace(/\/+$/, "");
       const match = (registry.getAvailable!() as PiCatalogEntryLike[]).find(
-        (entry) => (entry.id ?? "").toLowerCase() === target,
+        (entry) =>
+          (entry.id ?? "").toLowerCase() === model.model.toLowerCase() &&
+          (entry.baseUrl ?? "").replace(/\/+$/, "") === targetBase,
       );
       if (match?.provider) {
-        const found = registry.find!(match.provider, model.model);
+        const found = registry.find!(match.provider, match.id ?? model.model);
         if (found) {
           return found;
         }
       }
     }
-    throw new Error(
-      `pi-retro: model "${model.piProvider ?? "?"}/${model.model}" was not found in pi's model registry. ` +
-        `Check proposer/judge in pi-retro.json or re-pick via /retro setup.`,
-    );
+    throw new ModelNotRegistered();
   };
+
+  const notRegisteredMessage = (model: ModelConfig): string =>
+    `pi-retro: model "${model.piProvider ?? "?"}/${model.model}" was not found in pi's model registry. ` +
+    `Check proposer/judge in pi-retro.json or re-pick via /retro setup.`;
 
   const buildContext = (prompt: LlmPrompt) => ({
     systemPrompt: prompt.system,
     messages: [
-      { role: "user", content: [{ type: "text", text: prompt.user }] },
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, text: prompt.user }],
+        timestamp: Date.now(),
+      },
     ],
   });
 
   const buildOptions = (
     model: ModelConfig,
     signal?: AbortSignal,
-  ): Record<string, unknown> => ({
-    ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
-    ...(model.temperature !== undefined ? { temperature: model.temperature } : {}),
-    ...(signal ? { signal } : {}),
-    // Providers that route or cache per conversation consume this; others ignore it.
-    sessionId,
-  });
+  ): Record<string, unknown> => {
+    // Explicit config credentials win over registry-resolved ones,
+    // mirroring createFetchLlmClient's precedence.
+    const explicitKey = resolveApiKey(model);
+    const timeoutMs = model.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS;
+    const signals = signal ? [AbortSignal.timeout(timeoutMs), signal] : [AbortSignal.timeout(timeoutMs)];
+    const combinedSignal = signals.length > 1 ? AbortSignal.any(signals) : signals[0]!;
+    return {
+      ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
+      ...(model.temperature !== undefined ? { temperature: model.temperature } : {}),
+      ...(explicitKey ? { apiKey: explicitKey } : {}),
+      signal: combinedSignal,
+      // Providers that route or cache per conversation consume this; others ignore it.
+      sessionId,
+    };
+  };
 
   const textOf = (message: PiAssistantMessageLike | undefined): string =>
     (message?.content ?? [])
@@ -133,11 +171,15 @@ export function createPiNativeLlmClient(
       .join("");
 
   const assertOk = (message: PiAssistantMessageLike, model: ModelConfig): void => {
-    if (message.stopReason === "error" || message.errorMessage) {
+    if (
+      message.stopReason === "error" ||
+      message.stopReason === "aborted" ||
+      message.errorMessage
+    ) {
       throw new Error(
-        `LLM request failed (${model.provider}/${model.model}): ${
-          message.errorMessage ?? `stopReason=${message.stopReason ?? "?"}`
-        }`,
+        `LLM request failed (${model.provider}/${model.model}): ${scrubSecrets(
+          message.errorMessage ?? `stopReason=${message.stopReason ?? "?"}`,
+        )}`,
       );
     }
   };
@@ -149,7 +191,19 @@ export function createPiNativeLlmClient(
       signal?: AbortSignal,
       onToken?: (event: LlmStreamEvent) => void,
     ): Promise<string> {
-      const piModel = resolveModel(model);
+      let piModel: unknown;
+      try {
+        piModel = resolveModel(model);
+      } catch (err) {
+        if (err instanceof ModelNotRegistered && options.fallback) {
+          // Manual baseUrl endpoints live outside pi's catalog — keep the
+          // raw-fetch transport for them.
+          return options.fallback.complete(model, prompt, signal, onToken);
+        }
+        throw err instanceof ModelNotRegistered
+          ? new Error(notRegisteredMessage(model))
+          : err;
+      }
       const context = buildContext(prompt);
       const requestOptions = buildOptions(model, signal);
 

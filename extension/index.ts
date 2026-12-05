@@ -489,12 +489,14 @@ export async function handleRetroCommand(
       }
 
       const authResolver = createPiAuthResolver(ctx.modelRegistry);
+      const fetchLlm = createFetchLlmClient(fetch, authResolver);
       const llm =
         llmOverride ??
         createPiNativeLlmClient(ctx.modelRegistry, {
           sessionId: ctx.sessionManager?.getSessionId?.(),
+          fallback: fetchLlm,
         }) ??
-        createFetchLlmClient(fetch, authResolver);
+        fetchLlm;
       const currentTree = readHarnessTree(config.harnessRepo);
 
       if (compareSha) {
@@ -729,16 +731,19 @@ export async function handleRetroCommand(
       }
     };
 
+    const retroAuthResolver = createPiAuthResolver(ctx.modelRegistry);
+    const retroFetchLlm = createFetchLlmClient(fetch, retroAuthResolver);
     const runPromise = runRetro(config, {
       dryRun,
       llm:
         llmOverride ??
         createPiNativeLlmClient(ctx.modelRegistry, {
           sessionId: ctx.sessionManager?.getSessionId?.(),
+          fallback: retroFetchLlm,
         }) ??
         undefined,
       benchmarkRunner: benchRunnerOverride,
-      authResolver: createPiAuthResolver(ctx.modelRegistry),
+      authResolver: retroAuthResolver,
       signal: controller.signal,
       onStream: (event: RetroStreamEvent) => {
         if (event.kind === "reset") {
