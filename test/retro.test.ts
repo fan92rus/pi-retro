@@ -285,6 +285,7 @@ test("parseReviewVerdict accepts pass/reject and validates revise payloads", () 
   );
   assert.equal(pass.verdict, "pass");
   assert.equal(pass.proposal, null);
+  assert.deepEqual(parseReviewVerdict('  ```json\r\n{"verdict":"PASS","reason":"Evidence verified."}\r\n```  '), pass);
 
   const reject = parseReviewVerdict(
     JSON.stringify([{ verdict: "reject", reason: "Already covered by AGENTS.md." }]),
@@ -321,7 +322,11 @@ test("review declines changed IDs, omitted or blank evidence, and conflicting ve
   const proposal = checkpointProposalList[0]!;
   const revise = (replacement: object) => JSON.stringify({ verdict: "revise", reason: "Tighten.", proposal: replacement });
   const { evidence: _evidence, ...withoutEvidence } = proposal;
+  const pass = JSON.stringify({ verdict: "pass", reason: "yes" });
+  const reject = JSON.stringify({ verdict: "reject", reason: "no" });
   const invalid = [
+    [`\`\`\`json\n${pass}\n\`\`\`\n${reject}`, /one valid JSON verdict/],
+    [`${pass}\n${reject}`, /one valid JSON verdict/],
     [revise({ ...proposal, id: "different" }), /draft ID/],
     [revise(withoutEvidence), /nonempty evidence/],
     [revise({ ...proposal, evidence: ["  "] }), /nonempty evidence/],
@@ -331,15 +336,18 @@ test("review declines changed IDs, omitted or blank evidence, and conflicting ve
   try {
     for (const [response, error] of invalid) {
       let judgeCalls = 0;
+      let reviewCalls = 0;
       const inner = reviewStageLlm(proposal, response, adoptVerdict);
       const result = await runRetro(fx.config, {
         dryRun: true,
         llm: { async complete(model, prompt) {
           if (prompt.system.includes("independent Judge")) judgeCalls++;
+          if (prompt.system.includes("Proposal Reviewer")) reviewCalls++;
           return inner.complete(model, prompt);
         } },
       });
       assert.equal(judgeCalls, 0, response);
+      assert.equal(reviewCalls, 3, "invalid verdict persists through both repair attempts");
       assert.equal(result.adopted.length + result.rejected.length, 0);
       assert.equal(result.skipped.length, 1);
       assert.equal(result.skipped[0]?.id, proposal.id);
@@ -685,7 +693,8 @@ test("createPiAuthResolver resolves pi provider credentials, matches legacy conf
       { provider: "qwen-token-plan", id: "qwen4-max-preview", baseUrl: "https://qwen.example/v1" },
     ],
     find: (provider: string, modelId: string) =>
-      provider === "qwen-token-plan" && modelId === "qwen4-max-preview" ? { provider, id: modelId } : undefined,
+      provider === "qwen-token-plan" && modelId === "qwen4-max-preview"
+        ? { provider, id: modelId, baseUrl: "https://qwen.example/v1" } : undefined,
     getApiKeyAndHeaders: async () => ({
       ok: true,
       apiKey: "resolved-test-key",
@@ -1141,6 +1150,111 @@ test("dry-run benchmarks a revised adoption without writing the sidecar", async 
       else assert.equal(fs.existsSync(sidecar), false);
     }
     assert.equal(candidateRuns, 2);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("abort at saving state does not interrupt finalization after adoption", async () => {
+  const fx = setupFixture();
+  try {
+    const controller = new AbortController();
+    const nowIso = "2026-11-24T13:00:00Z";
+    const head = runGit(fx.harnessRepo, ["rev-parse", "HEAD"]).trim();
+    const result = await runRetro(fx.config, {
+      llm: twoPhaseLlm([checkpointProposalList[0]!], () => adoptVerdict),
+      nowIso,
+      signal: controller.signal,
+      onProgress(progress) {
+        if (progress.label !== "saving state") return;
+        assert.notEqual(runGit(fx.harnessRepo, ["rev-parse", "HEAD"]).trim(), head);
+        assert.equal(loadState(fx.stateFile).lastRunIso, null);
+        assert.ok(loadCheckpoint(fx.stateFile));
+        controller.abort(new Error("cancel at saving state"));
+      },
+    });
+    assert.ok(controller.signal.aborted);
+    assert.equal(result.adopted.length, 1);
+    assert.equal(result.adopted[0]?.sha, runGit(fx.harnessRepo, ["rev-parse", "--short", "HEAD"]).trim());
+    assert.equal(loadState(fx.stateFile).lastRunIso, nowIso);
+    assert.equal(loadCheckpoint(fx.stateFile), null);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("failed hooks roll back only Retro-owned index entries and file contents", async (t) => {
+  for (const scenario of ["rejection", "adoption", "replacement during hook"] as const) {
+    await t.test(scenario, async () => {
+      const fx = setupFixture();
+      try {
+        const rejects = scenario === "rejection";
+        const replaces = scenario === "replacement during hook";
+        const target = rejects ? "DECISIONS.md" : "AGENTS.md";
+        const original = fs.readFileSync(path.join(fx.harnessRepo, target), "utf8");
+        const unrelated = "prompts/external.md";
+        fs.writeFileSync(path.join(fx.harnessRepo, unrelated), "before\n");
+        runGit(fx.harnessRepo, ["add", "--", unrelated]);
+        runGit(fx.harnessRepo, ["commit", "-m", "test: seed unrelated file"]);
+        const head = runGit(fx.harnessRepo, ["rev-parse", "HEAD"]);
+        const hooks = path.join(fx.harnessRepo, ".git", "hooks");
+        runGit(fx.harnessRepo, ["config", "core.hooksPath", hooks]);
+        fs.writeFileSync(path.join(hooks, "pre-commit"), [
+          "#!/bin/sh",
+          "set -eu",
+          `echo staged > ${unrelated}`,
+          `git add -- ${unrelated}`,
+          `echo unstaged > ${unrelated}`,
+          "echo untracked > external-local.txt",
+          ...(replaces ? [`echo external-staged > ${target}`, `git add -- ${target}`, `echo external-worktree > ${target}`] : []),
+          "exit 1",
+          "",
+        ].join("\n"), { mode: 0o755 });
+        const llm = reviewStageLlm(checkpointProposalList[0]!,
+          JSON.stringify({ verdict: rejects ? "reject" : "pass", reason: "Checked." }), adoptVerdict);
+        await assert.rejects(() => runRetro(fx.config, { llm }), /uncommitted changes/);
+        assert.equal(runGit(fx.harnessRepo, ["rev-parse", "HEAD"]), head);
+        assert.equal(fs.readFileSync(path.join(fx.harnessRepo, unrelated), "utf8").trim(), "unstaged");
+        assert.equal(runGit(fx.harnessRepo, ["show", `:${unrelated}`]).trim(), "staged");
+        assert.equal(fs.readFileSync(path.join(fx.harnessRepo, "external-local.txt"), "utf8").trim(), "untracked");
+        assert.equal(fs.readFileSync(path.join(fx.harnessRepo, target), "utf8"), replaces ? "external-worktree\n" : original);
+        assert.equal(runGit(fx.harnessRepo, ["show", `:${target}`]).trim(), replaces ? "external-staged" : original.trim());
+        assert.equal(loadState(fx.stateFile).lastRunIso, null);
+      } finally {
+        fs.rmSync(fx.rootDir, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("failed adoption removes its added files and restores its pruned eval", async () => {
+  const fx = setupFixture();
+  try {
+    const evalDir = path.join(fx.harnessRepo, "evals");
+    fs.mkdirSync(evalDir);
+    const oldEval = JSON.stringify({ id: "old", kind: "friction", source: "auto-friction", prompt: "Old check", createdAt: "2020-01-01" });
+    fs.writeFileSync(path.join(evalDir, "old.json"), oldEval);
+    runGit(fx.harnessRepo, ["add", "evals/old.json"]);
+    runGit(fx.harnessRepo, ["commit", "-m", "test: seed old friction eval"]);
+    const hooks = path.join(fx.harnessRepo, ".git", "hooks");
+    runGit(fx.harnessRepo, ["config", "core.hooksPath", hooks]);
+    fs.writeFileSync(path.join(hooks, "pre-commit"), [
+      "#!/bin/sh",
+      "test -f skills/two/SKILL.md && test -f evals/friction-p2.json && test ! -f evals/old.json",
+      "echo $? > .git/hook-saw-retro-files",
+      "exit 1",
+      "",
+    ].join("\n"), { mode: 0o755 });
+    const result = await runRetro({ ...fx.config, benchmark: {
+      ...fx.config.benchmark, autoCaptureFriction: true, maxFrictionSamples: 1,
+    } }, { llm: twoPhaseLlm([checkpointProposalList[1]!], () => adoptVerdict) });
+    assert.equal(fs.readFileSync(path.join(fx.harnessRepo, ".git", "hook-saw-retro-files"), "utf8").trim(), "0");
+    assert.equal(result.adopted.length, 0);
+    assert.equal(result.skipped.length, 1);
+    assert.equal(fs.existsSync(path.join(fx.harnessRepo, "skills/two/SKILL.md")), false);
+    assert.deepEqual(fs.readdirSync(evalDir), ["old.json"]);
+    assert.equal(fs.readFileSync(path.join(evalDir, "old.json"), "utf8"), oldEval);
+    assert.equal(runGit(fx.harnessRepo, ["status", "--porcelain"]), "");
   } finally {
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }

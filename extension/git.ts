@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { resolveHarnessPath } from "./harness.ts";
 import { assertValidSha } from "./utils.ts";
 
 export type ProposalAction = "add" | "update" | "expand" | "shrink";
@@ -73,8 +74,8 @@ export function assertCleanWorkingTree(harnessRepo: string): void {
 
 /**
  * Restore the harness working tree to HEAD and remove untracked files created
- * during a failed apply/commit step. Safe because runRetro verifies a clean
- * working tree before touching disk.
+ * by explicit request. Do not use for rollback after a failed Retro commit:
+ * another writer may have changed unrelated files since the clean-tree check.
  */
 export function resetWorkingTree(harnessRepo: string): void {
   try {
@@ -83,6 +84,95 @@ export function resetWorkingTree(harnessRepo: string): void {
   } catch {
     // best-effort cleanup
   }
+}
+
+type FileSnapshot = { bytes: Buffer; mode: number } | null;
+
+function sameFile(a: FileSnapshot, b: FileSnapshot): boolean {
+  return a === null || b === null ? a === b : a.mode === b.mode && a.bytes.equals(b.bytes);
+}
+
+/** Keep path-local undo information across writes and Git hooks, never a worktree-wide reset. */
+export function trackHarnessChanges(harnessRepo: string, expectedHead: string) {
+  const root = fs.realpathSync(harnessRepo);
+  const files = new Map<string, { before: FileSnapshot; after: FileSnapshot }>();
+  const staged = new Map<string, string>();
+  const headMatches = () => runGit(harnessRepo, ["rev-parse", "HEAD"]).trim() === expectedHead;
+  const indexEntry = (relativePath: string) =>
+    runGit(harnessRepo, ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", relativePath]);
+
+  const fileAt = (relativePath: string) => {
+    const { absolutePath } = resolveHarnessPath(root, relativePath);
+    // Do not write/restore through a link, including one created by a hook.
+    for (let dir = path.dirname(absolutePath); dir !== root; dir = path.dirname(dir)) {
+      if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        throw new Error(`Not a regular harness path: ${relativePath}`);
+      }
+    }
+    const stat = fs.lstatSync(absolutePath, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) throw new Error(`Not a regular harness file: ${relativePath}`);
+    const snapshot = stat ? { bytes: fs.readFileSync(absolutePath), mode: stat.mode & 0o777 } : null;
+    return { absolutePath, snapshot };
+  };
+
+  return {
+    write(relativePath: string, mutate: () => void): void {
+      if (!headMatches()) throw new Error("Harness HEAD changed before writing.");
+      const current = fileAt(relativePath).snapshot;
+      const prior = files.get(relativePath);
+      if (prior && !sameFile(current, prior.after)) throw new Error(`Harness file changed: ${relativePath}`);
+      try {
+        mutate();
+      } finally {
+        const after = fileAt(relativePath).snapshot;
+        files.set(relativePath, { before: prior ? prior.before : current, after });
+      }
+    },
+    stage(paths: string[]): void {
+      if (!headMatches()) throw new Error("Harness HEAD changed before staging.");
+      const before = new Map(paths.map((relativePath) => {
+        const expected = files.get(relativePath);
+        if (!expected || !sameFile(fileAt(relativePath).snapshot, expected.after)) {
+          throw new Error(`Harness file changed before staging: ${relativePath}`);
+        }
+        return [relativePath, indexEntry(relativePath)] as const;
+      }));
+      runGit(harnessRepo, ["--literal-pathspecs", "add", "-A", "--", ...paths]);
+      for (const [relativePath, entry] of before) {
+        const after = indexEntry(relativePath);
+        if (after !== entry) staged.set(relativePath, after);
+      }
+    },
+    rollback(): void {
+      // Do not undo anything against a competing commit. The index and working
+      // copy are checked independently: a hook may have changed either one.
+      for (const [relativePath, expected] of staged) {
+        try {
+          if (!headMatches()) return;
+          if (indexEntry(relativePath) === expected) {
+            runGit(harnessRepo, ["--literal-pathspecs", "restore", "--staged", `--source=${expectedHead}`, "--", relativePath]);
+          }
+        } catch {
+          // Best effort; preserve the original apply/commit error.
+        }
+      }
+      for (const [relativePath, { before, after }] of files) {
+        try {
+          if (!headMatches()) return;
+          const { absolutePath, snapshot } = fileAt(relativePath);
+          if (sameFile(before, after) || !sameFile(snapshot, after)) continue;
+          if (before) {
+            fs.writeFileSync(absolutePath, before.bytes);
+            fs.chmodSync(absolutePath, before.mode);
+          } else {
+            fs.unlinkSync(absolutePath);
+          }
+        } catch {
+          // Best effort; preserve the original apply/commit error.
+        }
+      }
+    },
+  };
 }
 
 function hasStagedChanges(harnessRepo: string): boolean {
@@ -140,11 +230,15 @@ export function commitProposal(
   verdict: JudgeVerdictInput,
   proposerModel: string,
   judgeModel: string,
-  options?: { benchmarkSummary?: string; extraPaths?: string[] },
+  options?: { benchmarkSummary?: string; extraPaths?: string[]; changes?: ReturnType<typeof trackHarnessChanges> },
 ): CommitResult {
   ensureGitRepo(harnessRepo);
   const pathsToStage = [proposal.path, ...(options?.extraPaths ?? [])];
-  runGit(harnessRepo, ["add", "-A", "--", ...pathsToStage]);
+  if (options?.changes) {
+    options.changes.stage(pathsToStage);
+  } else {
+    runGit(harnessRepo, ["--literal-pathspecs", "add", "-A", "--", ...pathsToStage]);
+  }
 
   if (!hasStagedChanges(harnessRepo)) {
     return { committed: false, sha: null, fullSha: null };
@@ -171,9 +265,10 @@ export function commitRejection(
   proposerModel: string,
   judgeModel: string,
   nowIso = new Date().toISOString(),
+  expectedHead?: string,
 ): CommitResult {
-  ensureGitRepo(harnessRepo);
-  const expectedHead = runGit(harnessRepo, ["rev-parse", "HEAD"]).trim();
+  assertCleanWorkingTree(harnessRepo);
+  const changes = trackHarnessChanges(harnessRepo, expectedHead ?? runGit(harnessRepo, ["rev-parse", "HEAD"]).trim());
   const decisionsPath = path.join(harnessRepo, "DECISIONS.md");
   const existing = fs.existsSync(decisionsPath)
     ? fs.readFileSync(decisionsPath, "utf8").trimEnd()
@@ -190,9 +285,9 @@ export function commitRejection(
     `- **Judge Rejection Reason**: ${verdict.reason.replace(/\s+/g, " ").trim()}`,
   ].join("\n");
 
-  fs.writeFileSync(decisionsPath, existing + entry + "\n", "utf8");
   try {
-    runGit(harnessRepo, ["add", "--", "DECISIONS.md"]);
+    changes.write("DECISIONS.md", () => fs.writeFileSync(decisionsPath, existing + entry + "\n", "utf8"));
+    changes.stage(["DECISIONS.md"]);
 
     if (!hasStagedChanges(harnessRepo)) {
       return { committed: false, sha: null, fullSha: null };
@@ -214,10 +309,7 @@ export function commitRejection(
     const sha = runGit(harnessRepo, ["rev-parse", "--short", "HEAD"]).trim();
     return { committed: true, sha, fullSha };
   } catch (err) {
-    // Do not clean up against a competing commit.
-    if (runGit(harnessRepo, ["rev-parse", "HEAD"]).trim() === expectedHead) {
-      resetWorkingTree(harnessRepo);
-    }
+    changes.rollback();
     throw err;
   }
 }

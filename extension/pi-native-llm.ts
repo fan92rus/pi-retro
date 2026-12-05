@@ -103,19 +103,27 @@ export function createPiNativeLlmClient(
   class ModelNotRegistered extends Error {}
   class CustomEndpoint extends Error {}
 
-  const resolveModel = (model: ModelConfig): unknown => {
+  const verifyEndpoint = (found: unknown, model: ModelConfig, sentKey: string | undefined): unknown => {
+    // Pi can resolve its own auth for virtual routes. An explicit config key is
+    // for the configured endpoint and must not follow a mismatched virtual route.
+    const entry = found as PiCatalogEntryLike & { api?: string };
+    if (catalogEndpointDiffers(found, model.baseUrl) ||
+      (sentKey && entry.api === "pi-virtual" && normalizeBaseUrl(entry.baseUrl ?? "") !== normalizeBaseUrl(model.baseUrl))) {
+      throw new CustomEndpoint(
+        "pi-retro: configured baseUrl differs from pi's model registry. Configure a fetch transport for the custom endpoint or re-pick the model via /retro setup.",
+      );
+    }
+    return found;
+  };
+
+  const resolveModel = (model: ModelConfig, sentKey: string | undefined): unknown => {
     const providerId = model.piProvider?.trim();
     if (providerId) {
       // A pinned provider is explicit intent: never cross to another
       // provider with a same-id model, even if the catalog has one.
       const found = registry.find!(providerId, model.model);
       if (found) {
-        if (catalogEndpointDiffers(found, model.baseUrl)) {
-          throw new CustomEndpoint(
-            "pi-retro: configured baseUrl differs from pi's model registry. Configure a fetch transport for the custom endpoint or re-pick the model via /retro setup.",
-          );
-        }
-        return found;
+        return verifyEndpoint(found, model, sentKey);
       }
       throw new ModelNotRegistered();
     }
@@ -132,7 +140,7 @@ export function createPiNativeLlmClient(
       if (match?.provider) {
         const found = registry.find!(match.provider, match.id ?? model.model);
         if (found) {
-          return found;
+          return verifyEndpoint(found, model, sentKey);
         }
       }
     }
@@ -229,9 +237,10 @@ export function createPiNativeLlmClient(
       signal?: AbortSignal,
       onToken?: (event: LlmStreamEvent) => void,
     ): Promise<string> {
+      const sentKey = resolveApiKey(model);
       let piModel: unknown;
       try {
-        piModel = resolveModel(model);
+        piModel = resolveModel(model, sentKey);
       } catch (err) {
         if ((err instanceof ModelNotRegistered || err instanceof CustomEndpoint) && options.fallback) {
           // Fetch keeps the configured endpoint rather than dispatching to the catalog URL.
@@ -242,7 +251,6 @@ export function createPiNativeLlmClient(
           : err;
       }
       const context = buildContext(prompt);
-      const sentKey = resolveApiKey(model);
       const requestOptions = buildOptions(model, signal, sentKey);
 
       // The registry routes virtual models through streamSimple, even when

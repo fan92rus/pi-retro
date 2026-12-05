@@ -217,7 +217,14 @@ export function validateReviewReplacement(proposal: Proposal, draftId?: string):
 }
 
 export function parseReviewVerdict(rawText: string, draftId?: string): ReviewVerdict {
-  let parsed = extractJson(rawText);
+  const reply = rawText.trim();
+  const fence = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(reply);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fence?.[1] ?? reply);
+  } catch {
+    throw new Error("Review output must contain exactly one valid JSON verdict.");
+  }
   if (Array.isArray(parsed)) {
     if (parsed.length !== 1) {
       throw new Error("Review output must contain exactly one verdict.");

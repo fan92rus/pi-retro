@@ -1063,11 +1063,14 @@ export function writeAndPruneFrictionEval(
   harnessRepo: string,
   evalCase: BenchEvalCase,
   maxFrictionSamples: number,
+  trackWrite: (relativePath: string, write: () => void) => void = (_path, write) => write(),
 ): { writtenPath: string; prunedPaths: string[] } {
   const relPath = `evals/${evalCase.id}.json`;
   const target = resolveHarnessPath(harnessRepo, relPath);
-  fs.mkdirSync(path.dirname(target.absolutePath), { recursive: true });
-  fs.writeFileSync(target.absolutePath, JSON.stringify(evalCase, null, 2) + "\n", "utf8");
+  trackWrite(target.relativePath, () => {
+    fs.mkdirSync(path.dirname(target.absolutePath), { recursive: true });
+    fs.writeFileSync(target.absolutePath, JSON.stringify(evalCase, null, 2) + "\n", "utf8");
+  });
 
   const prunedPaths: string[] = [];
   if (maxFrictionSamples > 0) {
@@ -1093,10 +1096,10 @@ export function writeAndPruneFrictionEval(
           continue;
         }
         try {
-          fs.unlinkSync(victim.filePath);
+          trackWrite(victim.relativePath, () => fs.unlinkSync(victim.filePath));
           prunedPaths.push(victim.relativePath);
-        } catch {
-          // already gone
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
         }
       }
     }

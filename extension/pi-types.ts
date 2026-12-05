@@ -1,4 +1,4 @@
-import { catalogEndpointDiffers, normalizeBaseUrl, resolveApiKey, type PiAuthResolver } from "./llm.ts";
+import { normalizeBaseUrl, resolveApiKey, type PiAuthResolver } from "./llm.ts";
 import type { PiRegistryModel } from "./setup.ts";
 
 export interface PiResourcesDiscoverResult {
@@ -149,30 +149,29 @@ export function createPiAuthResolver(registry?: PiModelRegistry): PiAuthResolver
     return undefined;
   }
   return async (model) => {
-    let providerId = model.piProvider;
-    if (!providerId && registry.getAvailable) {
-      // Configs written before piProvider existed: match registry by model id + baseUrl.
-      const targetId = model.model.toLowerCase();
-      const targetBase = normalizeBaseUrl(model.baseUrl);
-      const match = registry
-        .getAvailable()
-        .find(
-          (m) =>
-            m.id.toLowerCase() === targetId &&
-            normalizeBaseUrl(m.baseUrl ?? "") === targetBase,
-        );
-      providerId = match?.provider;
-    }
-    if (!providerId) {
-      return undefined;
-    }
+    const targetBase = normalizeBaseUrl(model.baseUrl);
+    const matchesEndpoint = (url: unknown): boolean =>
+      typeof url === "string" && Boolean(targetBase) && normalizeBaseUrl(url) === targetBase;
+    const pinnedProvider = model.piProvider?.trim();
+    // Older configs don't pin a provider; older registries may only expose the catalog list.
+    const match = !pinnedProvider || !registry.find
+      ? registry.getAvailable?.().find((m) =>
+          (!pinnedProvider || m.provider === pinnedProvider) &&
+          m.id.toLowerCase() === model.model.toLowerCase() && matchesEndpoint(m.baseUrl),
+        )
+      : undefined;
+    const providerId = pinnedProvider || match?.provider;
+    if (!providerId) return undefined;
 
-    const found = registry.find?.(providerId, model.model);
-    // A configured custom endpoint must not get redirected or receive registry credentials.
-    if (catalogEndpointDiffers(found, model.baseUrl)) {
+    const modelId = match?.id ?? model.model;
+    const found = registry.find ? registry.find(providerId, modelId) : match;
+    const entry = found as Partial<PiRegistryModel> | undefined;
+    // A lookup miss or an unknown endpoint is not authorization to send a provider key.
+    if (!entry || entry.id?.toLowerCase() !== modelId.toLowerCase() ||
+      (entry.provider !== undefined && entry.provider !== providerId) || !matchesEndpoint(entry.baseUrl)) {
       return undefined;
     }
-    if (found && registry.getApiKeyAndHeaders) {
+    if (registry.getApiKeyAndHeaders) {
       const auth = await registry.getApiKeyAndHeaders(found);
       if (!auth.ok) {
         if (resolveApiKey(model)) {
@@ -182,7 +181,8 @@ export function createPiAuthResolver(registry?: PiModelRegistry): PiAuthResolver
           `No pi credentials for provider "${providerId}": ${auth.error ?? "not configured"}. Run /login for that provider or set proposer/judge apiKeyEnv in pi-retro config.`,
         );
       }
-      return { apiKey: auth.apiKey, headers: auth.headers, baseUrl: auth.baseUrl };
+      if (auth.baseUrl?.trim() && !matchesEndpoint(auth.baseUrl)) return undefined;
+      return { apiKey: auth.apiKey, headers: auth.headers };
     }
     if (registry.getApiKeyForProvider) {
       const apiKey = await registry.getApiKeyForProvider(providerId);

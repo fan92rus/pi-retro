@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import test from "node:test";
 import {
   createPiNativeLlmClient,
@@ -145,6 +146,7 @@ test("routes a virtual model without a token callback", async () => {
   };
   const client = createPiNativeLlmClient(registry)!;
   assert.equal(await client.complete(virtual, prompt), "routed result");
+  await assert.rejects(() => client.complete({ ...virtual, apiKey: "fixture-key" }, prompt), /baseUrl.*\/retro setup/);
   assert.equal(routed, 1);
 });
 
@@ -282,6 +284,59 @@ test("a pinned catalog model with a different configured URL sends only to that 
     "Content-Type": "application/json", Authorization: "Bearer fixture-key",
   }]]);
   await assert.rejects(() => createPiNativeLlmClient(registry)!.complete(configured, prompt), /baseUrl.*\/retro setup/);
+});
+
+test("real fetch fallback does not attach registry auth without a verified endpoint", async () => {
+  const received: Array<{ url: string | undefined; authorization: unknown; registryHeader: unknown }> = [];
+  const server = createServer((req, res) => {
+    received.push({ url: req.url, authorization: req.headers.authorization, registryHeader: req.headers["x-registry-only"] });
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: "local" } }] }));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const configured = { ...model, baseUrl: `http://127.0.0.1:${address.port}/v1` };
+    for (const [entry, authBaseUrl] of [
+      [undefined, undefined],
+      [{ id: model.model }, undefined],
+      [{ id: "wrong-model", baseUrl: configured.baseUrl }, undefined],
+      [{ id: model.model, baseUrl: model.baseUrl }, undefined],
+      [{ id: model.model, baseUrl: configured.baseUrl }, `${configured.baseUrl}/other`],
+      [{ id: model.model, baseUrl: configured.baseUrl }, configured.baseUrl],
+    ] as const) {
+      let providerLookups = 0;
+      let modelLookups = 0;
+      const registry = {
+        find: () => entry,
+        getApiKeyForProvider: async () => { providerLookups++; return "fake-provider-key"; },
+        getApiKeyAndHeaders: async () => {
+          modelLookups++;
+          return { ok: true, apiKey: "fake-model-key", headers: { "X-Registry-Only": "fixture" }, baseUrl: authBaseUrl };
+        },
+      };
+      const fallback = createFetchLlmClient(fetch, createPiAuthResolver(registry));
+      // A pinned catalog miss takes the same fallback path as a native-capable host.
+      const client = entry ? fallback : createPiNativeLlmClient({
+        ...registry, complete: async () => { throw new Error("catalog miss must not reach native dispatch"); },
+      }, { fallback })!;
+      assert.equal(await client.complete(configured, prompt), "local");
+      const verified = authBaseUrl === configured.baseUrl;
+      assert.deepEqual(received.pop(), {
+        url: "/v1/chat/completions",
+        authorization: verified ? "Bearer fake-model-key" : undefined,
+        registryHeader: verified ? "fixture" : undefined,
+      });
+      assert.equal(providerLookups, 0);
+      assert.equal(modelLookups, authBaseUrl === undefined ? 0 : 1);
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+  }
 });
 
 test("a pinned provider miss never dispatches to another provider with the same id", async () => {
@@ -532,6 +587,24 @@ test("legacy scan skips a same-id catalog entry with a mismatched baseUrl", asyn
 
   assert.equal(out, "fb");
   assert.equal(fallbackCalls, 1);
+});
+
+test("legacy native lookup preserves the configured endpoint if find disagrees with the scan", async () => {
+  const { piProvider: _omit, ...legacy } = model;
+  const configured = { ...legacy, apiKey: "fixture-key" };
+  const registry = {
+    find: () => ({ id: model.model, baseUrl: "https://different.example/v1" }),
+    getAvailable: () => [{ id: model.model, provider: model.piProvider, baseUrl: model.baseUrl }],
+    complete: async () => { assert.fail("native dispatch would redirect the explicit key"); },
+  };
+  const client = createPiNativeLlmClient(registry, { fallback: {
+    async complete(config) {
+      assert.deepEqual(config, configured);
+      return "configured endpoint";
+    },
+  } })!;
+  assert.equal(await client.complete(configured, prompt), "configured endpoint");
+  await assert.rejects(() => createPiNativeLlmClient(registry)!.complete(configured, prompt), /baseUrl.*\/retro setup/);
 });
 
 test("key rotated mid-flight is still redacted (dispatch-time snapshot)", async () => {

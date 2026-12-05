@@ -4,8 +4,8 @@ import {
   commitProposal,
   commitRejection,
   ensureGitRepo,
-  resetWorkingTree,
   runGit,
+  trackHarnessChanges,
 } from "./git.ts";
 import {
   applyVirtualEdit,
@@ -327,6 +327,13 @@ export async function runRetro(
   };
   const signal = options.signal;
   const throwIfAborted = () => signal?.throwIfAborted();
+  let finalizing = false;
+  const beginFinalization = () => {
+    if (!finalizing) throwIfAborted();
+    // Once the last batch starts writing commits, finish the cursor and
+    // checkpoint updates even if the caller cancels during "saving state".
+    if (!dryRun) finalizing = true;
+  };
 
   const callDurations: number[] = [];
   const emit = (p: Omit<RetroProgress, "avgCallMs">) => {
@@ -555,7 +562,7 @@ export async function runRetro(
   };
 
   const recordRejection = (proposal: Proposal, verdict: JudgeVerdict): string | null => {
-    throwIfAborted();
+    if (!finalizing) throwIfAborted();
     if (dryRun) return null;
     assertHarnessUnchanged();
     try {
@@ -566,6 +573,7 @@ export async function runRetro(
         config.proposer.model,
         config.judge.model,
         nowIso,
+        expectedHarnessHead,
       );
       expectedHarnessHead = commit.fullSha ?? expectedHarnessHead;
       return commit.sha;
@@ -1132,6 +1140,7 @@ export async function runRetro(
             const benchReason = `Benchmark regression (${bench.summary})${regressedIds ? ` — ${regressedIds}` : ""}`;
             // Stored in DECISIONS.md/git, which the proposer reads: aggregate only, so it can't optimize for the judge.
             const storedBenchReason = `Benchmark regression (${bench.summary})`;
+            beginFinalization();
             for (const { proposal: stagedProp, verdict: stagedVerdict } of stagedAdopted) {
               const benchVerdict: JudgeVerdict = {
                 verdict: "reject",
@@ -1170,6 +1179,7 @@ export async function runRetro(
     }
 
     if (batchAllowed) {
+      beginFinalization();
       for (const { proposal: stagedProp, verdict: stagedVerdict } of stagedAdopted) {
         if (dryRun) {
           adopted.push({
@@ -1183,13 +1193,10 @@ export async function runRetro(
           });
           continue;
         }
-        throwIfAborted();
         assertHarnessUnchanged();
+        const changes = trackHarnessChanges(config.harnessRepo, expectedHarnessHead!);
         try {
-          applyHarnessEdit(config.harnessRepo, {
-            path: stagedProp.path,
-            content: stagedProp.content,
-          });
+          changes.write(stagedProp.path, () => applyHarnessEdit(config.harnessRepo, stagedProp));
           const extraPaths: string[] = [];
           if (config.benchmark.autoCaptureFriction) {
             const frictionEval = buildFrictionEvalFromProposal(
@@ -1203,6 +1210,7 @@ export async function runRetro(
                 config.harnessRepo,
                 frictionEval,
                 config.benchmark.maxFrictionSamples,
+                changes.write,
               );
               extraPaths.push(writtenPath, ...prunedPaths);
             }
@@ -1213,7 +1221,7 @@ export async function runRetro(
             stagedVerdict,
             config.proposer.model,
             config.judge.model,
-            { benchmarkSummary, extraPaths },
+            { benchmarkSummary, extraPaths, changes },
           );
           if (commit.committed) {
             expectedHarnessHead = commit.fullSha ?? expectedHarnessHead;
@@ -1235,8 +1243,8 @@ export async function runRetro(
             });
           }
         } catch (err) {
+          changes.rollback();
           assertHarnessHead();
-          resetWorkingTree(config.harnessRepo);
           skipped.push({
             id: stagedProp.id,
             path: stagedProp.path,
@@ -1248,6 +1256,7 @@ export async function runRetro(
     }
   }
 
+  beginFinalization();
   emit({
     phase: "apply",
     label: dryRun ? "summarizing dry-run" : "saving state",
@@ -1258,7 +1267,7 @@ export async function runRetro(
     outcome: lastOutcome,
   });
 
-  throwIfAborted();
+  if (!finalizing) throwIfAborted();
   if (!dryRun) {
     assertHarnessUnchanged();
     saveState(config.stateFile, {
