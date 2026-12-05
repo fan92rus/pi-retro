@@ -72,6 +72,8 @@ export interface PiModelRegistry {
 export interface PiCommandContext {
   ui: PiUI;
   modelRegistry?: PiModelRegistry;
+  /** Session state; getSessionId feeds per-conversation provider routing (opencode-go). */
+  sessionManager?: { getSessionId?(): string | undefined };
   reload(): Promise<void>;
 }
 

@@ -19,6 +19,7 @@ import {
 import { getRecentCommits, revertCommit } from "./git.ts";
 import { readHarnessTree } from "./harness.ts";
 import { createFetchLlmClient, type LlmClient } from "./llm.ts";
+import { createPiNativeLlmClient } from "./pi-native-llm.ts";
 import {
   createPiAuthResolver,
   type PiCommandContext,
@@ -488,7 +489,12 @@ export async function handleRetroCommand(
       }
 
       const authResolver = createPiAuthResolver(ctx.modelRegistry);
-      const llm = llmOverride ?? createFetchLlmClient(fetch, authResolver);
+      const llm =
+        llmOverride ??
+        createPiNativeLlmClient(ctx.modelRegistry, {
+          sessionId: ctx.sessionManager?.getSessionId?.(),
+        }) ??
+        createFetchLlmClient(fetch, authResolver);
       const currentTree = readHarnessTree(config.harnessRepo);
 
       if (compareSha) {
@@ -725,7 +731,12 @@ export async function handleRetroCommand(
 
     const runPromise = runRetro(config, {
       dryRun,
-      llm: llmOverride,
+      llm:
+        llmOverride ??
+        createPiNativeLlmClient(ctx.modelRegistry, {
+          sessionId: ctx.sessionManager?.getSessionId?.(),
+        }) ??
+        undefined,
       benchmarkRunner: benchRunnerOverride,
       authResolver: createPiAuthResolver(ctx.modelRegistry),
       signal: controller.signal,
