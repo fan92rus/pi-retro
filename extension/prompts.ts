@@ -321,8 +321,8 @@ export function buildIssuePrompt(params: {
     "3. Every issue MUST cite concrete session evidence (session ID + quote/pattern).",
     "4. ANTI-OSCILLATION: Inspect the COMPLETE git history and DECISIONS.md. Do not re-report an issue whose fix was already adopted, nor a previously rejected idea, unless new evidence shows it still recurs.",
     "5. ALREADY COVERED = NO ISSUE: Before reporting an issue, check the CURRENT HARNESS TREE and the content of existing AGENTS.md/skills it names. If an existing rule already states the same point — even in different words — the issue is already covered; do NOT report it. Paraphrase-duplication counts as duplication.",
-    "7. Describe the problem only — do NOT prescribe a file, action, or solution (that is the proposal phase).",
-    "8. Return ONLY a strict JSON array of issues (no markdown commentary outside JSON):",
+    "6. Describe the problem only — do NOT prescribe a file, action, or solution (that is the proposal phase).",
+    "7. Return ONLY a strict JSON array of issues (no markdown commentary outside JSON):",
     "[",
     "  {",
     '    "id": "short-kebab-id",',
@@ -396,7 +396,7 @@ export function buildJudgePrompt(params: {
 }): { system: string; user: string } {
   const system = [
     "You are the independent Judge in pi-retro. You gate changes to the agent harness; adopted proposals are auto-committed without human diff review.",
-    "Evaluate the single proposal below against FIVE criteria:",
+    "Evaluate the single proposal below against SEVEN criteria:",
     "1. Session evidence: Is the problem real, recurring, and supported by the session digests, or is it a one-off / hallucinated issue?",
     "2. Harness quality: Does it improve the harness without contradicting existing rules or over-specifying?",
     "3. Anti-oscillation: Check the COMPLETE git history (including reverts) and DECISIONS.md. Reject if it bounces back toward a reverted commit or previously rejected idea without compelling new evidence addressing the original failure reason.",

@@ -20,6 +20,7 @@ import piRetroExtension, {
   type RetroRunEntryData,
 } from "../extension/index.ts";
 import { createFetchLlmClient, extractJson, type LlmClient, type LlmPrompt, type LlmStreamEvent } from "../extension/llm.ts";
+import { estimateTokens } from "../extension/roi.ts";
 import { estimateHistoricalSavings, formatRetroSummary, parseIssues, parseJudgeVerdict, parseProposals, parseReviewVerdict, parseSingleProposal, runRetro, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
 import { ensureSymlink, modelConfigFromRegistry, setupHarnessRepo } from "../extension/setup.ts";
 
@@ -219,6 +220,15 @@ test("reviewer revise replaces the proposal before the judge sees it", async () 
     assert.ok(
       seenUser.some((u) => u.includes("One terse rule.") && !u.includes("hugely verbose")),
       "judge never saw the revised proposal",
+    );
+    // The judge's ROI brief must price the REVISION, not the draft:
+    // afterTokens must equal the revised content's estimate.
+    const judgePrompt = seenUser.find((u) => u.includes("Token impact:")) ?? "";
+    assert.ok(judgePrompt, "judge prompt missing Token impact line");
+    const expectedAfter = estimateTokens(revised.content);
+    assert.ok(
+      judgePrompt.includes(`-> ${expectedAfter} est. tokens`),
+      `judge token estimate is not the revised content's (${expectedAfter}): ${judgePrompt.split("\n").find((l) => l.includes("Token impact:")) ?? judgePrompt.slice(0, 200)}`,
     );
   } finally {
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
