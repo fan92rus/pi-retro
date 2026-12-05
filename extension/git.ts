@@ -173,6 +173,7 @@ export function commitRejection(
   nowIso = new Date().toISOString(),
 ): CommitResult {
   ensureGitRepo(harnessRepo);
+  const expectedHead = runGit(harnessRepo, ["rev-parse", "HEAD"]).trim();
   const decisionsPath = path.join(harnessRepo, "DECISIONS.md");
   const existing = fs.existsSync(decisionsPath)
     ? fs.readFileSync(decisionsPath, "utf8").trimEnd()
@@ -213,7 +214,10 @@ export function commitRejection(
     const sha = runGit(harnessRepo, ["rev-parse", "--short", "HEAD"]).trim();
     return { committed: true, sha, fullSha };
   } catch (err) {
-    resetWorkingTree(harnessRepo);
+    // Do not clean up against a competing commit.
+    if (runGit(harnessRepo, ["rev-parse", "HEAD"]).trim() === expectedHead) {
+      resetWorkingTree(harnessRepo);
+    }
     throw err;
   }
 }

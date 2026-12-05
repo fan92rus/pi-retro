@@ -3,6 +3,7 @@ import path from "node:path";
 import { expandHome } from "./config.ts";
 import type { ProposalAction } from "./git.ts";
 import type { JudgeVerdict, Proposal, RetroIssue } from "./prompts.ts";
+import type { SessionDigest } from "./sessions.ts";
 import { writeFileAtomic } from "./utils.ts";
 
 export interface StagedAdoption {
@@ -41,6 +42,9 @@ export interface RetroCheckpoint {
   version: 2;
   nowIso: string;
   sessionsScanned: number;
+  /** Optional only for older checkpoints, which cannot be resumed safely. */
+  sessionSnapshot?: { digests: SessionDigest[]; processedMap: Record<string, number> };
+  harnessHead?: string;
   totalProposals: number;
   pending: RetroIssue[];
   stagedAdopted?: StagedAdoption[];

@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { ModelConfig } from "./config.ts";
 import {
+  catalogEndpointDiffers,
+  DEFAULT_LLM_MAX_TOKENS,
+  DEFAULT_LLM_TEMPERATURE,
   DEFAULT_LLM_TIMEOUT_MS,
+  normalizeBaseUrl,
   resolveApiKey,
   type LlmClient,
   type LlmPrompt,
@@ -86,7 +90,7 @@ export function createPiNativeLlmClient(
   if (
     !registry ||
     typeof registry.find !== "function" ||
-    typeof registry.complete !== "function"
+    (typeof registry.complete !== "function" && typeof registry.streamSimple !== "function")
   ) {
     return undefined;
   }
@@ -97,6 +101,7 @@ export function createPiNativeLlmClient(
       : randomUUID();
 
   class ModelNotRegistered extends Error {}
+  class CustomEndpoint extends Error {}
 
   const resolveModel = (model: ModelConfig): unknown => {
     const providerId = model.piProvider?.trim();
@@ -105,6 +110,11 @@ export function createPiNativeLlmClient(
       // provider with a same-id model, even if the catalog has one.
       const found = registry.find!(providerId, model.model);
       if (found) {
+        if (catalogEndpointDiffers(found, model.baseUrl)) {
+          throw new CustomEndpoint(
+            "pi-retro: configured baseUrl differs from pi's model registry. Configure a fetch transport for the custom endpoint or re-pick the model via /retro setup.",
+          );
+        }
         return found;
       }
       throw new ModelNotRegistered();
@@ -113,11 +123,11 @@ export function createPiNativeLlmClient(
       // Configs written before piProvider existed: match the catalog by
       // model id AND base URL (same rule as the auth resolver), then look
       // up with the catalog's canonical id spelling.
-      const targetBase = model.baseUrl.replace(/\/+$/, "");
+      const targetBase = normalizeBaseUrl(model.baseUrl);
       const match = (registry.getAvailable!() as PiCatalogEntryLike[]).find(
         (entry) =>
           (entry.id ?? "").toLowerCase() === model.model.toLowerCase() &&
-          (entry.baseUrl ?? "").replace(/\/+$/, "") === targetBase,
+          normalizeBaseUrl(entry.baseUrl ?? "") === targetBase,
       );
       if (match?.provider) {
         const found = registry.find!(match.provider, match.id ?? model.model);
@@ -158,8 +168,8 @@ export function createPiNativeLlmClient(
     const signals = signal ? [AbortSignal.timeout(timeoutMs), signal] : [AbortSignal.timeout(timeoutMs)];
     const combinedSignal = signals.length > 1 ? AbortSignal.any(signals) : signals[0]!;
     return {
-      ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
-      ...(model.temperature !== undefined ? { temperature: model.temperature } : {}),
+      maxTokens: model.maxTokens ?? DEFAULT_LLM_MAX_TOKENS,
+      temperature: model.temperature ?? DEFAULT_LLM_TEMPERATURE,
       ...(explicitKey ? { apiKey: explicitKey } : {}),
       signal: combinedSignal,
       // Providers that route or cache per conversation consume this; others ignore it.
@@ -223,9 +233,8 @@ export function createPiNativeLlmClient(
       try {
         piModel = resolveModel(model);
       } catch (err) {
-        if (err instanceof ModelNotRegistered && options.fallback) {
-          // Manual baseUrl endpoints live outside pi's catalog — keep the
-          // raw-fetch transport for them.
+        if ((err instanceof ModelNotRegistered || err instanceof CustomEndpoint) && options.fallback) {
+          // Fetch keeps the configured endpoint rather than dispatching to the catalog URL.
           return options.fallback.complete(model, prompt, signal, onToken);
         }
         throw err instanceof ModelNotRegistered
@@ -236,15 +245,19 @@ export function createPiNativeLlmClient(
       const sentKey = resolveApiKey(model);
       const requestOptions = buildOptions(model, signal, sentKey);
 
-      if (onToken && typeof registry.streamSimple === "function") {
+      // The registry routes virtual models through streamSimple, even when
+      // the caller wants only the final result (e.g. the benchmark judge).
+      if (typeof registry.streamSimple === "function") {
         let streamResult: PiAssistantMessageLike;
         try {
-          const stream = registry.streamSimple!(piModel, context, requestOptions);
-          for await (const event of stream) {
-            if (event.type === "text_delta" && event.delta) {
-              onToken({ kind: "text", delta: event.delta });
-            } else if (event.type === "thinking_delta" && event.delta) {
-              onToken({ kind: "thinking", delta: event.delta });
+          const stream = registry.streamSimple(piModel, context, requestOptions);
+          if (onToken) {
+            for await (const event of stream) {
+              if (event.type === "text_delta" && event.delta) {
+                onToken({ kind: "text", delta: event.delta });
+              } else if (event.type === "thinking_delta" && event.delta) {
+                onToken({ kind: "thinking", delta: event.delta });
+              }
             }
           }
           streamResult = await stream.result();

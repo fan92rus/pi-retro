@@ -207,9 +207,21 @@ export function parseJudgeVerdict(rawText: string): JudgeVerdict {
   };
 }
 
-export function parseReviewVerdict(rawText: string): ReviewVerdict {
+export function validateReviewReplacement(proposal: Proposal, draftId?: string): void {
+  if (draftId !== undefined && proposal.id !== draftId) {
+    throw new Error("Review replacement must preserve the draft ID.");
+  }
+  if (!proposal.evidence.some((item) => typeof item === "string" && item.trim().length > 0)) {
+    throw new Error("Review replacement requires nonempty evidence.");
+  }
+}
+
+export function parseReviewVerdict(rawText: string, draftId?: string): ReviewVerdict {
   let parsed = extractJson(rawText);
-  if (Array.isArray(parsed) && parsed.length > 0) {
+  if (Array.isArray(parsed)) {
+    if (parsed.length !== 1) {
+      throw new Error("Review output must contain exactly one verdict.");
+    }
     parsed = parsed[0];
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -227,11 +239,9 @@ export function parseReviewVerdict(rawText: string): ReviewVerdict {
     if (!obj.proposal || typeof obj.proposal !== "object" || Array.isArray(obj.proposal)) {
       throw new Error("Review verdict 'revise' requires a full replacement 'proposal' object.");
     }
-    return {
-      verdict: "revise",
-      reason: obj.reason.trim(),
-      proposal: proposalFromObject(obj.proposal as Record<string, unknown>),
-    };
+    const proposal = proposalFromObject(obj.proposal as Record<string, unknown>);
+    validateReviewReplacement(proposal, draftId);
+    return { verdict: "revise", reason: obj.reason.trim(), proposal };
   }
   return { verdict: verdictNorm, reason: obj.reason.trim(), proposal: null };
 }
@@ -252,13 +262,13 @@ export function buildReviewPrompt(params: {
   const system = [
     "You are the Proposal Reviewer in pi-retro — an adversarial checker BETWEEN the proposer and the judge. Adopted proposals are auto-committed without human diff review, so your job is to catch weak proposals before the judge wastes a call on them.",
     "Check the proposal below and return exactly one of:",
-    '- "pass": evidence is real and cited correctly, the change adds genuinely new behavior, and no existing harness file already covers it.',
-    '- "revise": the idea is worth keeping but the draft is flawed (evidence misquoted, content too verbose, overlaps an existing file that should be targeted instead). Return a FULL corrected proposal object under "proposal" — same id, improved content. Never invent session evidence you cannot find in the digests.',
-    '- "reject": the problem is already covered by existing AGENTS.md/skills content (paraphrase counts), the evidence is fabricated or one-off, or the change is out of scope. State the decisive factor in "reason".',
+    '- "pass": evidence is real and cited correctly, and the change is a non-duplicative improvement. Behavior-preserving shrink or consolidation and useful helpers for existing skills qualify without adding new policy.',
+    '- "revise": the idea is worth keeping but the draft is flawed (evidence misquoted, content too verbose, overlaps an existing file that should be targeted instead). Return a FULL corrected proposal object under "proposal" — same id, nonempty evidence from the digests, improved content. Never invent evidence.',
+    '- "reject": the change merely adds another copy of existing guidance (paraphrase counts), the evidence is fabricated or one-off, or the change is out of scope. State the decisive factor in "reason".',
     "",
     "HARD RULES:",
     "1. VERIFY EVIDENCE: every cited session ID/quote must appear in the RECENT SCRUBBED SESSION FRICTION DIGESTS. If the quotes do not exist, that is reject-grade fabrication — unless a correct quote exists in the digests, in which case prefer revise.",
-    "2. CHECK DUPLICATION against the CURRENT HARNESS TREE: if an existing file already states the same rule in different words, the proposal must be revised to target THAT file (action update/expand) or rejected.",
+    "2. CHECK DUPLICATION against the CURRENT HARNESS TREE: revise duplicate additions to improve the existing file or reject them. Removing duplicate wording while preserving its rule is consolidation, not duplication.",
     "3. SCOPE SAFETY: relative harness-repo path only; never .., absolute paths, .git, or extension source code; never delete DECISIONS.md.",
     '4. In "revise", the replacement content must be TERSE — no padding, no restating what existing rules already say.',
     "",
@@ -354,7 +364,7 @@ export function buildDraftPrompt(params: {
     "1b. SKILL FORMAT (pi drops anything else silently): a skill is skills/<kebab-name>/SKILL.md starting with frontmatter \"---\\nname: <kebab-name>\\ndescription: <one line: what it does and when to use it>\\n---\\n\". The description is all the agent sees until it opens the skill, so make it state the trigger. Scripts go in skills/<name>/scripts/<file> (shebang first line, invoked by relative path from SKILL.md) and only into a skill that already exists.",
     "2. Allowed actions: \"add\", \"update\", \"expand\", or \"shrink\" (pruning bloat is encouraged).",
     "3. Cite concrete session evidence (session ID + quote/pattern) and explain why the fix is a general rule rather than a one-off patch.",
-    "3b. CONSOLIDATE FIRST: The harness tree above lists every existing file. If an existing skill or AGENTS.md already covers this topic — even partially or in different words — prefer action \"update\"/\"expand\" on THAT file instead of creating a new skill. A new skills/<name>/ directory is the LAST resort: use it only when no existing file covers the topic. Judge rejects new skills that restate existing rules in other words, so a duplicate skill wastes the whole run.",
+    "3b. CONSOLIDATE FIRST: Use the CURRENT HARNESS TREE to find the existing skill or AGENTS.md that covers the topic. Prefer a behavior-preserving shrink or consolidation, a targeted update/expansion, or a useful helper script in that existing skill. Use a new skills/<name>/ directory only when no existing file covers the topic.",
     "4. ANTI-OSCILLATION RULE: Check the COMPLETE git history and DECISIONS.md. NEVER re-introduce a reverted commit or previously rejected idea unless new session evidence directly addresses the original failure reason.",
     "5. SCOPE SAFETY: Only target relative paths inside the harness repo (never .., absolute paths, .git, or extension source code). Never delete DECISIONS.md.",
     `6. ${tokenEconomyRule(params.agentsMdTokens, params.maxAgentsMdTokens)}`,
@@ -402,10 +412,14 @@ export function buildJudgePrompt(params: {
     "3. Anti-oscillation: Check the COMPLETE git history (including reverts) and DECISIONS.md. Reject if it bounces back toward a reverted commit or previously rejected idea without compelling new evidence addressing the original failure reason.",
     "4. Scope safety: Relative path inside the harness repo, no path traversal, no .git edits, no secrets, no extension self-modification.",
     "5. Token economy & ROI: pi stays lean (~8-10k tokens per call). AGENTS.md is always-on every turn, whereas skills/* and prompts/* are on-demand. Weigh the per-turn token cost against generous expected future savings (a single avoided user correction or tool-error retry saves ~8-10k tokens!) and the bounded past-history check below. Reject verbose prose or low-ROI AGENTS.md additions; favor terse 1-line rules, shrink/pruning edits, or moving specialized workflows to skills/*.",
-    "6. PARAPHRASE DUPLICATION: Read the existing harness files named in the proposal's path neighborhood. If an existing AGENTS.md rule or skill already states the SAME point — even in different words or a different file — REJECT. A rule restated in new words adds context cost without new behavior. Only a genuinely new capability passes.",
-    "7. NEW-SKILL BAR: For action \"add\" with a skills/<name>/ path, the proposal must justify against the EXISTING skills: name at least one existing skill it was checked against and why none covers this. On a fresh harness with no existing skills, instead confirm from the CURRENT HARNESS TREE that no existing file covers the topic. A new skill that overlaps an existing one is rejected even when the wording differs.",
+    "6. PARAPHRASE DUPLICATION: Reject adding another copy of existing guidance, even with different wording. Behavior-preserving shrink or consolidation that reduces context cost is an improvement. A useful helper for an existing skill may implement a documented workflow without adding a new rule.",
+    "7. NEW-SKILL BAR: Apply only when creating a new skill directory in the CURRENT HARNESS TREE. The proposal must name an existing skill it checked and explain why none covers the topic. If there are no existing skills, confirm from the tree that no existing file covers it. Reject overlapping new skills, even when worded differently.",
     "",
-    "Be strict: the default verdict is REJECT. Adopt only when the proposal survives ALL SEVEN criteria with concrete evidence, and no existing harness content already covers it. Return ONLY a strict JSON object:",
+    'Pure shrink: Remove duplicate wording in AGENTS.md while keeping the same behavior; eligible if the evidence supports the savings.',
+    'Existing-skill helper: Add skills/checks/scripts/check.sh under the existing checks skill to reduce repeated manual steps; not subject to the new-skill bar.',
+    'Genuinely new skill: Create skills/new-topic/SKILL.md in a directory absent from the tree; it must meet the new-skill bar.',
+    "",
+    "Be strict: the default verdict is REJECT. Adopt only with concrete evidence when the proposal meets every applicable criterion. Return ONLY a strict JSON object:",
     '{ "verdict": "adopt" | "reject", "reason": "max 2 sentences; lead with the decisive factor", "oscillationRisk": "none" | "low" | "high" }',
   ].join("\n");
 

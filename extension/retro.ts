@@ -5,6 +5,7 @@ import {
   commitRejection,
   ensureGitRepo,
   resetWorkingTree,
+  runGit,
 } from "./git.ts";
 import {
   applyVirtualEdit,
@@ -57,6 +58,7 @@ import {
   parseProposals,
   parseReviewVerdict,
   parseSingleProposal,
+  validateReviewReplacement,
   type JudgeVerdict,
   type Proposal,
   type RetroIssue,
@@ -343,6 +345,31 @@ export async function runRetro(
   }
 
   const checkpoint = dryRun ? null : loadCheckpoint(config.stateFile);
+  if (checkpoint && (!checkpoint.sessionSnapshot || !checkpoint.harnessHead)) {
+    throw new Error("This retro checkpoint lacks the original session or harness snapshot. Use /retro discard and rerun.");
+  }
+  const getHarnessHead = () => runGit(config.harnessRepo, ["rev-parse", "HEAD"]).trim();
+  let expectedHarnessHead = checkpoint?.harnessHead ?? (dryRun ? undefined : getHarnessHead());
+  class HarnessChanged extends Error {}
+  const assertHarnessHead = () => {
+    if (!dryRun && getHarnessHead() !== expectedHarnessHead) {
+      throw new HarnessChanged("Harness HEAD changed since the retro snapshot. No further changes applied; use /retro discard and rerun.");
+    }
+  };
+  const assertHarnessUnchanged = () => {
+    if (!dryRun) {
+      assertHarnessHead();
+      try {
+        assertCleanWorkingTree(config.harnessRepo);
+      } catch (err) {
+        throw new HarnessChanged(err instanceof Error ? err.message : String(err));
+      }
+    }
+  };
+  if (checkpoint) assertHarnessHead();
+  // Use the time of collection, not the end of the spotter call, as the cursor.
+  const nowIso = checkpoint?.nowIso ?? options.nowIso ?? new Date().toISOString();
+
   // Calls = 1 issue-spotter + (draft + review + judge) per issue. With 0 = unlimited the
   // issue count is unknown until the spotter returns, so estimate only that call.
   const cap = config.maxProposalsPerRun;
@@ -357,7 +384,7 @@ export async function runRetro(
   });
 
   const state = loadState(config.stateFile);
-  const { digests, processedMap } = collectSessions({
+  const { digests, processedMap } = checkpoint?.sessionSnapshot ?? collectSessions({
     sessionsDir: config.sessionsDir,
     lastRunIso: state.lastRunIso,
     processedSessions: state.processedSessions,
@@ -453,8 +480,15 @@ export async function runRetro(
         });
       };
     };
+    const dispatch = async (request: LlmPrompt, label: string) => {
+      const onToken = streamTokens(label);
+      throwIfAborted();
+      const response = await llm.complete(model, request, signal, onToken);
+      throwIfAborted();
+      return response;
+    };
     const start = Date.now();
-    const raw = await llm.complete(model, prompt, signal, streamTokens(meta.label));
+    const raw = await dispatch(prompt, meta.label);
     callDurations.push(Date.now() - start);
     try {
       return {
@@ -476,6 +510,8 @@ export async function runRetro(
         : {
             system: prompt.system,
             user: [
+              prompt.user,
+              "",
               `Your previous reply was not valid JSON: ${errMsg}`,
               "Return the corrected reply as ONLY strict JSON per the schema. Escape every double quote, backslash, and newline inside string values (use \\\", \\\\, and \\n). No markdown fences, no commentary.",
               "",
@@ -485,7 +521,7 @@ export async function runRetro(
           };
       thinking = "";
       const retry1Start = Date.now();
-      const repaired = await llm.complete(model, repairPrompt, signal, streamTokens(meta.retryLabel));
+      const repaired = await dispatch(repairPrompt, meta.retryLabel);
       callDurations.push(Date.now() - retry1Start);
       try {
         return {
@@ -505,7 +541,7 @@ export async function runRetro(
         };
         thinking = "";
         const retry2Start = Date.now();
-        const fresh = await llm.complete(model, freshPrompt, signal, streamTokens(retry2Label));
+        const fresh = await dispatch(freshPrompt, retry2Label);
         callDurations.push(Date.now() - retry2Start);
         return {
           value: parse(fresh),
@@ -518,7 +554,27 @@ export async function runRetro(
     }
   };
 
-  let nowIso: string;
+  const recordRejection = (proposal: Proposal, verdict: JudgeVerdict): string | null => {
+    throwIfAborted();
+    if (dryRun) return null;
+    assertHarnessUnchanged();
+    try {
+      const commit = commitRejection(
+        config.harnessRepo,
+        proposal,
+        verdict,
+        config.proposer.model,
+        config.judge.model,
+        nowIso,
+      );
+      expectedHarnessHead = commit.fullSha ?? expectedHarnessHead;
+      return commit.sha;
+    } catch {
+      assertHarnessUnchanged();
+      return null;
+    }
+  };
+
   let issues: RetroIssue[];
   let totalProposals: number;
   let sessionsScanned: number;
@@ -529,10 +585,28 @@ export async function runRetro(
   let completedBefore: number;
   let issueMeta: { raw: string; thinking?: string; durationMs: number; retries: number } | undefined;
 
+  const persistProgress = (nextIndex: number) => {
+    throwIfAborted();
+    if (!dryRun) {
+      saveCheckpoint(config.stateFile, {
+        version: 2,
+        nowIso,
+        sessionsScanned,
+        sessionSnapshot: { digests, processedMap },
+        harnessHead: expectedHarnessHead,
+        totalProposals,
+        pending: issues.slice(nextIndex),
+        stagedAdopted,
+        adopted,
+        rejected,
+        skipped,
+      });
+    }
+  };
+
   const baselineTree = readHarnessTree(config.harnessRepo);
 
   if (checkpoint) {
-    nowIso = checkpoint.nowIso;
     issues = checkpoint.pending;
     totalProposals = checkpoint.totalProposals;
     sessionsScanned = checkpoint.sessionsScanned;
@@ -572,7 +646,6 @@ export async function runRetro(
       retries: issueResult.retries,
     };
 
-    nowIso = options.nowIso ?? new Date().toISOString();
     totalProposals = issues.length;
     sessionsScanned = digests.length;
     stagedAdopted = [];
@@ -580,19 +653,7 @@ export async function runRetro(
     rejected = [];
     skipped = [];
     completedBefore = 0;
-    if (!dryRun && issues.length > 0) {
-      saveCheckpoint(config.stateFile, {
-        version: 2,
-        nowIso,
-        sessionsScanned,
-        totalProposals,
-        pending: issues,
-        stagedAdopted,
-        adopted,
-        rejected,
-        skipped,
-      });
-    }
+    if (issues.length > 0) persistProgress(0);
   }
 
   let candidateTree = baselineTree;
@@ -613,7 +674,7 @@ export async function runRetro(
       label: checkpoint
         ? `resuming — ${issues.length} issue(s) pending`
         : `found ${issues.length} issue(s) — drafting proposals`,
-      step: 1,
+      step: 1 + CALLS_PER_ISSUE * completedBefore,
       totalSteps,
       remainingCalls: CALLS_PER_ISSUE * issues.length,
       preview,
@@ -635,7 +696,7 @@ export async function runRetro(
     emit({
       phase: "apply",
       label: `${kind} ${completedBefore + index + 1}/${totalProposals}: ${truncateText(title, 60)}`,
-      step: 4 + CALLS_PER_ISSUE * index,
+      step: 4 + CALLS_PER_ISSUE * (completedBefore + index),
       totalSteps,
       remainingCalls: CALLS_PER_ISSUE * (issues.length - index - 1),
       preview,
@@ -648,22 +709,6 @@ export async function runRetro(
         total: totalProposals,
         proposal,
         reason,
-      });
-    }
-  };
-
-  const persistProgress = (nextIndex: number) => {
-    if (!dryRun) {
-      saveCheckpoint(config.stateFile, {
-        version: 2,
-        nowIso,
-        sessionsScanned,
-        totalProposals,
-        pending: issues.slice(nextIndex),
-        stagedAdopted,
-        adopted,
-        rejected,
-        skipped,
       });
     }
   };
@@ -702,7 +747,7 @@ export async function runRetro(
         phase: "draft",
         label: `drafting proposal ${globalIndex + 1}/${totalProposals}: ${truncateText(issue.title, 50)}`,
         retryLabel: "proposer retry (invalid JSON)",
-        step: 2 + CALLS_PER_ISSUE * issueIndex,
+        step: 2 + CALLS_PER_ISSUE * globalIndex,
         totalSteps,
         remainingCalls: remaining,
         timeoutMs: config.proposer.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
@@ -798,6 +843,7 @@ export async function runRetro(
     // 2b. Adversarial review stage (fail-closed): verify cited evidence against
     // the digests, catch paraphrase-duplication, tighten or consolidate before
     // the judge spends a call on a sloppy draft.
+    const draftId = safeProposal.id;
     let review: ReviewVerdict;
     let reviewRaw = "";
     let reviewThinking: string | undefined;
@@ -810,11 +856,11 @@ export async function runRetro(
         decisions: currentHistory.decisions,
         sessionDigestsText,
       });
-      const reviewResult = await callJson(config.judge, reviewPrompt, parseReviewVerdict, {
+      const reviewResult = await callJson(config.judge, reviewPrompt, (raw) => parseReviewVerdict(raw, draftId), {
         phase: "review",
         label: `reviewing proposal ${globalIndex + 1}/${totalProposals}`,
         retryLabel: "reviewer retry (invalid JSON)",
-        step: 3 + CALLS_PER_ISSUE * issueIndex,
+        step: 3 + CALLS_PER_ISSUE * globalIndex,
         totalSteps,
         remainingCalls: remaining - 1,
         timeoutMs: config.judge.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
@@ -842,6 +888,7 @@ export async function runRetro(
       continue;
     }
 
+    throwIfAborted();
     options.onDiscussion?.({
       type: "review",
       index: globalIndex + 1,
@@ -852,25 +899,13 @@ export async function runRetro(
       thinking: reviewThinking,
       durationMs: reviewDurationMs,
     });
+    throwIfAborted();
 
     if (review.verdict === "reject") {
       emitDecision(issueIndex, "rejected", safeProposal, `Reviewer: ${review.reason}`);
-      let reviewDecisionSha: string | null = null;
-      if (!dryRun) {
-        try {
-          const commit = commitRejection(
-            config.harnessRepo,
-            safeProposal,
-            { verdict: "reject", reason: `Reviewer: ${review.reason}`, oscillationRisk: "low" },
-            config.proposer.model,
-            config.judge.model,
-            nowIso,
-          );
-          reviewDecisionSha = commit.sha;
-        } catch {
-          reviewDecisionSha = null;
-        }
-      }
+      const reviewDecisionSha = recordRejection(safeProposal, {
+        verdict: "reject", reason: `Reviewer: ${review.reason}`, oscillationRisk: "low",
+      });
       rejected.push({
         id: safeProposal.id,
         path: safeProposal.path,
@@ -883,10 +918,12 @@ export async function runRetro(
       continue;
     }
 
-    if (review.verdict === "revise" && review.proposal) {
+    if (review.verdict === "revise") {
       // Re-validate the replacement through the same scope + budget gates.
       try {
         const revised = review.proposal;
+        if (!revised) throw new Error("Missing reviewer replacement.");
+        validateReviewReplacement(revised, draftId);
         const resolved = resolveHarnessPath(config.harnessRepo, revised.path);
         if (isProtectedEvalPath(resolved.relativePath)) {
           throw new Error("Cannot modify protected evals/ path.");
@@ -956,7 +993,7 @@ export async function runRetro(
         phase: "judge",
         label: `judging proposal ${globalIndex + 1}/${totalProposals}`,
         retryLabel: "judge retry (invalid JSON)",
-        step: 4 + CALLS_PER_ISSUE * issueIndex,
+        step: 4 + CALLS_PER_ISSUE * globalIndex,
         totalSteps,
         remainingCalls: remaining - 2,
         timeoutMs: config.judge.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
@@ -1002,6 +1039,7 @@ export async function runRetro(
       tokenRoiBrief,
     });
 
+    throwIfAborted();
     // 4. Stage Judge-adopted proposals for a single end-of-run real harness benchmark,
     // or log Judge-rejected proposals immediately to DECISIONS.md.
     if (verdict.verdict === "adopt") {
@@ -1011,22 +1049,7 @@ export async function runRetro(
         content: safeProposal.content,
       });
     } else {
-      let decisionSha: string | null = null;
-      if (!dryRun) {
-        try {
-          const commit = commitRejection(
-            config.harnessRepo,
-            safeProposal,
-            verdict,
-            config.proposer.model,
-            config.judge.model,
-            nowIso,
-          );
-          decisionSha = commit.sha;
-        } catch {
-          decisionSha = null;
-        }
-      }
+      const decisionSha = recordRejection(safeProposal, verdict);
       rejected.push({
         id: safeProposal.id,
         path: safeProposal.path,
@@ -1088,14 +1111,18 @@ export async function runRetro(
             candidateResponses,
             usage,
           });
+          throwIfAborted();
           benchmarkSummary = bench.summary;
-          updateCaseStats(benchState, bench.results, nowIso);
-          // Once committed, the candidate tree is the next run's baseline: its responses are free baselines then.
-          if (bench.passed && !dryRun) {
-            benchState.baselineTreeHash = hashBenchTree(candidateTree);
-            benchState.baselines = candidateResponses;
+          if (!dryRun) {
+            assertHarnessUnchanged();
+            updateCaseStats(benchState, bench.results, nowIso);
+            // Once committed, the candidate tree is the next run's baseline: its responses are free baselines then.
+            if (bench.passed) {
+              benchState.baselineTreeHash = hashBenchTree(candidateTree);
+              benchState.baselines = candidateResponses;
+            }
+            saveBenchState(config.stateFile, benchState);
           }
-          saveBenchState(config.stateFile, benchState);
           if (!bench.passed) {
             batchAllowed = false;
             const regressedIds = bench.results
@@ -1111,22 +1138,7 @@ export async function runRetro(
                 reason: storedBenchReason,
                 oscillationRisk: stagedVerdict.oscillationRisk,
               };
-              let decisionSha: string | null = null;
-              if (!dryRun) {
-                try {
-                  const commit = commitRejection(
-                    config.harnessRepo,
-                    stagedProp,
-                    benchVerdict,
-                    config.proposer.model,
-                    config.judge.model,
-                    nowIso,
-                  );
-                  decisionSha = commit.sha;
-                } catch {
-                  decisionSha = null;
-                }
-              }
+              const decisionSha = recordRejection(stagedProp, benchVerdict);
               rejected.push({
                 id: stagedProp.id,
                 path: stagedProp.path,
@@ -1139,7 +1151,7 @@ export async function runRetro(
             lastOutcome = `rejected batch (${stagedAdopted.length}): ${truncateText(benchReason, 140)}`;
           }
         } catch (err) {
-          if (signal?.aborted) {
+          if (signal?.aborted || err instanceof HarnessChanged) {
             throw err;
           }
           batchAllowed = false;
@@ -1171,6 +1183,8 @@ export async function runRetro(
           });
           continue;
         }
+        throwIfAborted();
+        assertHarnessUnchanged();
         try {
           applyHarnessEdit(config.harnessRepo, {
             path: stagedProp.path,
@@ -1202,6 +1216,7 @@ export async function runRetro(
             { benchmarkSummary, extraPaths },
           );
           if (commit.committed) {
+            expectedHarnessHead = commit.fullSha ?? expectedHarnessHead;
             adopted.push({
               id: stagedProp.id,
               action: stagedProp.action,
@@ -1220,6 +1235,7 @@ export async function runRetro(
             });
           }
         } catch (err) {
+          assertHarnessHead();
           resetWorkingTree(config.harnessRepo);
           skipped.push({
             id: stagedProp.id,
@@ -1242,7 +1258,9 @@ export async function runRetro(
     outcome: lastOutcome,
   });
 
+  throwIfAborted();
   if (!dryRun) {
+    assertHarnessUnchanged();
     saveState(config.stateFile, {
       lastRunIso: nowIso,
       processedSessions: processedMap,

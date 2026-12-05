@@ -4,7 +4,8 @@ import {
   createPiNativeLlmClient,
   type PiNativeRegistryLike,
 } from "../extension/pi-native-llm.ts";
-import type { LlmStreamEvent } from "../extension/llm.ts";
+import { createFetchLlmClient, type LlmStreamEvent } from "../extension/llm.ts";
+import { createPiAuthResolver } from "../extension/pi-types.ts";
 import type { ModelConfig } from "../extension/config.ts";
 
 const model: ModelConfig = {
@@ -126,6 +127,50 @@ test("streams tokens via streamSimple and emits mapped events", async () => {
   ]);
 });
 
+test("routes a virtual model without a token callback", async () => {
+  const virtual = { ...model, model: "virtual-test" };
+  const virtualEntry = { id: virtual.model, api: "pi-virtual", baseUrl: "pi-virtual://route" };
+  let routed = 0;
+  const registry: PiNativeRegistryLike = {
+    find: () => virtualEntry,
+    complete: async () => { throw new Error("must be routed before streaming"); },
+    streamSimple: (selected) => {
+      assert.equal(selected, virtualEntry);
+      routed++;
+      return {
+        async *[Symbol.asyncIterator]() { throw new Error("no token callback was requested"); },
+        result: async () => ({ content: [{ type: "text", text: "routed result" }] }),
+      };
+    },
+  };
+  const client = createPiNativeLlmClient(registry)!;
+  assert.equal(await client.complete(virtual, prompt), "routed result");
+  assert.equal(routed, 1);
+});
+
+test("fetch and native use identical sampling defaults and keep explicit overrides", async () => {
+  const nativeOptions: unknown[] = [];
+  const fetchOptions: unknown[] = [];
+  const native = createPiNativeLlmClient({
+    find: () => ({ baseUrl: `${model.baseUrl}/` }),
+    complete: async (_model, _context, opts) => {
+      nativeOptions.push([opts?.maxTokens, opts?.temperature]);
+      return { content: [{ type: "text", text: "native" }] };
+    },
+  })!;
+  const fallback = createFetchLlmClient(async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    fetchOptions.push([body.max_tokens, body.temperature]);
+    return Response.json({ choices: [{ message: { content: "fetch" } }] });
+  });
+  for (const config of [model, { ...model, maxTokens: 512, temperature: 0 }]) {
+    await native.complete(config, prompt);
+    await fallback.complete(config, prompt);
+  }
+  assert.deepEqual(fetchOptions, [[16_384, 0.2], [512, 0]]);
+  assert.deepEqual(nativeOptions, fetchOptions);
+});
+
 test("surfaces provider errors from the assistant message", async () => {
   const registry: PiNativeRegistryLike = {
     find: () => ({}),
@@ -209,6 +254,34 @@ test("manual baseUrl model without a catalog entry uses the fallback transport",
 
   assert.equal(out, "from-fetch");
   assert.equal(fallbackCalls, 1);
+});
+
+test("a pinned catalog model with a different configured URL sends only to that URL", async () => {
+  let nativeCalls = 0;
+  let registryAuthCalls = 0;
+  const requests: unknown[] = [];
+  const registry = {
+    find: (provider: string, id: string) => provider === model.piProvider && id === model.model
+      ? { provider, id, baseUrl: model.baseUrl } : undefined,
+    getApiKeyAndHeaders: async () => {
+      registryAuthCalls++;
+      return { ok: true, baseUrl: model.baseUrl, headers: { "X-Registry-Only": "secret" } };
+    },
+    complete: async () => { nativeCalls++; return { content: [] }; },
+  };
+  const fallback = createFetchLlmClient(async (url, init) => {
+    requests.push([String(url), init?.headers]);
+    return Response.json({ choices: [{ message: { content: "local" } }] });
+  }, createPiAuthResolver(registry));
+  const configured = { ...model, baseUrl: "http://localhost:1234/v1/", apiKey: "fixture-key" };
+  const client = createPiNativeLlmClient(registry, { fallback })!;
+  assert.equal(await client.complete(configured, prompt), "local");
+  assert.equal(nativeCalls, 0);
+  assert.equal(registryAuthCalls, 0);
+  assert.deepEqual(requests, [["http://localhost:1234/v1/chat/completions", {
+    "Content-Type": "application/json", Authorization: "Bearer fixture-key",
+  }]]);
+  await assert.rejects(() => createPiNativeLlmClient(registry)!.complete(configured, prompt), /baseUrl.*\/retro setup/);
 });
 
 test("a pinned provider miss never dispatches to another provider with the same id", async () => {
@@ -394,9 +467,10 @@ test("registry rejections are scrubbed on both complete and streaming paths", as
   assert.ok(client);
   const withKey = { ...model, apiKey: "sk-live-abc123456789" };
 
-  // Non-streaming rejection.
+  // Legacy registry.complete rejection when streamSimple is unavailable.
+  const legacyClient = createPiNativeLlmClient({ ...registry, streamSimple: undefined })!;
   await assert.rejects(
-    () => client.complete(withKey, prompt),
+    () => legacyClient.complete(withKey, prompt),
     (err: Error) => {
       assert.ok(!err.message.includes("sk-live-abc123456789"), "key leaked (complete)");
       assert.ok(err.message.includes("[REDACTED_API_KEY]"), "not redacted (complete)");

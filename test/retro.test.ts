@@ -5,7 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadState, saveState, validateConfig, type RetroConfig } from "../extension/config.ts";
-import { getRecentCommits } from "../extension/git.ts";
+import { benchStatePathFor } from "../extension/bench.ts";
+import { getRecentCommits, runGit } from "../extension/git.ts";
+import { buildDraftPrompt, buildJudgePrompt, buildReviewPrompt } from "../extension/prompts.ts";
 import piRetroExtension, {
   createPiAuthResolver,
   formatRetroStatus,
@@ -21,7 +23,7 @@ import piRetroExtension, {
 } from "../extension/index.ts";
 import { createFetchLlmClient, extractJson, type LlmClient, type LlmPrompt, type LlmStreamEvent } from "../extension/llm.ts";
 import { estimateTokens } from "../extension/roi.ts";
-import { estimateHistoricalSavings, formatRetroSummary, parseIssues, parseJudgeVerdict, parseProposals, parseReviewVerdict, parseSingleProposal, runRetro, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
+import { estimateHistoricalSavings, formatRetroSummary, parseIssues, parseJudgeVerdict, parseProposals, parseReviewVerdict, parseSingleProposal, runRetro, checkpointPathFor, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
 import { ensureSymlink, modelConfigFromRegistry, setupHarnessRepo } from "../extension/setup.ts";
 
 function setupFixture(): {
@@ -313,6 +315,111 @@ test("parseReviewVerdict accepts pass/reject and validates revise payloads", () 
     parseReviewVerdict(JSON.stringify({ verdict: "approve", reason: "x" })),
   );
   assert.throws(() => parseReviewVerdict(JSON.stringify({ verdict: "pass" })), "missing reason");
+});
+
+test("review declines changed IDs, omitted or blank evidence, and conflicting verdicts before judging", async () => {
+  const proposal = checkpointProposalList[0]!;
+  const revise = (replacement: object) => JSON.stringify({ verdict: "revise", reason: "Tighten.", proposal: replacement });
+  const { evidence: _evidence, ...withoutEvidence } = proposal;
+  const invalid = [
+    [revise({ ...proposal, id: "different" }), /draft ID/],
+    [revise(withoutEvidence), /nonempty evidence/],
+    [revise({ ...proposal, evidence: ["  "] }), /nonempty evidence/],
+    [JSON.stringify([{ verdict: "pass", reason: "yes" }, { verdict: "reject", reason: "no" }]), /one verdict/],
+  ] as const;
+  const fx = setupFixture();
+  try {
+    for (const [response, error] of invalid) {
+      let judgeCalls = 0;
+      const inner = reviewStageLlm(proposal, response, adoptVerdict);
+      const result = await runRetro(fx.config, {
+        dryRun: true,
+        llm: { async complete(model, prompt) {
+          if (prompt.system.includes("independent Judge")) judgeCalls++;
+          return inner.complete(model, prompt);
+        } },
+      });
+      assert.equal(judgeCalls, 0, response);
+      assert.equal(result.adopted.length + result.rejected.length, 0);
+      assert.equal(result.skipped.length, 1);
+      assert.equal(result.skipped[0]?.id, proposal.id);
+      assert.throws(() => parseReviewVerdict(response, proposal.id), error);
+    }
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("revalidates reviewer replacements after the discussion callback before judging", async () => {
+  const proposal = checkpointProposalList[0]!;
+  const inner = reviewStageLlm(proposal, JSON.stringify({ verdict: "revise", reason: "Tighter.", proposal }), adoptVerdict);
+  const fx = setupFixture();
+  try {
+    for (const change of [{ id: "different" }, { evidence: ["   "] }]) {
+      let judgeCalls = 0;
+      const result = await runRetro(fx.config, {
+        dryRun: true,
+        llm: { async complete(model, prompt) {
+          if (prompt.system.includes("independent Judge")) judgeCalls++;
+          return inner.complete(model, prompt);
+        } },
+        onDiscussion(event) {
+          if (event.type === "review") Object.assign(event.review.proposal!, change);
+        },
+      });
+      assert.equal(judgeCalls, 0);
+      assert.equal(result.skipped.length, 1);
+      assert.equal(result.adopted.length, 0);
+    }
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("review repair keeps the exact original evidence and harness context", async () => {
+  const fx = setupFixture();
+  const inner = reviewStageLlm(checkpointProposalList[0]!, '{"verdict":', adoptVerdict);
+  const reviewPrompts: string[] = [];
+  try {
+    const result = await runRetro(fx.config, {
+      dryRun: true,
+      llm: { async complete(model, prompt) {
+        if (prompt.system.includes("Proposal Reviewer")) {
+          reviewPrompts.push(prompt.user);
+          if (reviewPrompts.length === 2) return JSON.stringify({ verdict: "pass", reason: "Verified." });
+        }
+        return inner.complete(model, prompt);
+      } },
+    });
+    assert.equal(result.adopted.length, 1);
+    assert.equal(reviewPrompts.length, 2);
+    assert.match(reviewPrompts[0]!, /timeout running full suite/);
+    assert.match(reviewPrompts[0]!, /Be concise/);
+    assert.match(reviewPrompts[0]!, /chore: init harness/);
+    assert.ok(reviewPrompts[1]!.includes(reviewPrompts[0]!));
+    assert.match(reviewPrompts[1]!, /Previous reply:\s*\{"verdict":/);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("prompts distinguish behavior-preserving shrink, existing-skill helpers, and new skills", () => {
+  const context = {
+    harnessTreeText: "AGENTS.md\nskills/checks/SKILL.md", gitHistory: "", decisions: "", sessionDigestsText: "",
+  };
+  const issue = checkpointIssues[0]!;
+  const proposal = parseSingleProposal(JSON.stringify(checkpointProposalList[0]));
+  const draft = buildDraftPrompt({ ...context, issue, issues: [issue], agentsMdTokens: 10, maxAgentsMdTokens: 100 });
+  const review = buildReviewPrompt({ ...context, proposal });
+  const judge = buildJudgePrompt({ ...context, proposal, tokenRoiBrief: "" });
+  for (const { system } of [draft, review, judge]) {
+    assert.match(system, /behavior-preserving (shrink|consolidation)/i);
+  }
+  assert.match(judge.system, /NEW-SKILL BAR: Apply only when creating a new skill directory/i);
+  assert.match(judge.system, /Pure shrink: .*duplicate wording.*same behavior.*eligible/i);
+  assert.match(judge.system, /Existing-skill helper: .*skills\/checks\/scripts\/check\.sh.*not subject to the new-skill bar/i);
+  assert.match(judge.system, /Genuinely new skill: .*skills\/new-topic\/SKILL\.md.*must meet the new-skill bar/i);
+  assert.doesNotMatch(review.system + judge.system, /Only a genuinely new capability passes|the change adds genuinely new behavior/);
 });
 
 test("validateConfig accepts identical proposer and judge models and rejects invalid timeoutMs", () => {
@@ -816,6 +923,18 @@ test("runRetro saves checkpoint on abort and resumes to completion", async () =>
     assert.equal(loadState(fx.config.stateFile).lastRunIso, null);
     assert.equal(getRecentCommits(fx.harnessRepo, 10).length, 1);
 
+    // Original evidence disappears from disk and a newer session arrives while paused.
+    const sessionPath = path.join(fx.sessionsDir, "my-project", "sess-abc.jsonl");
+    const latePath = path.join(fx.sessionsDir, "my-project", "sess-late.jsonl");
+    const originalMtime = fs.statSync(sessionPath).mtimeMs;
+    fs.writeFileSync(latePath, fs.readFileSync(sessionPath, "utf8")
+      .replaceAll("sess-abc", "sess-late").replace("timeout running full suite", "late-arrival-only"));
+    const lateMtime = new Date(Date.parse(cp.nowIso) + 60_000);
+    fs.utimesSync(latePath, lateMtime, lateMtime);
+    fs.unlinkSync(sessionPath);
+
+    const steps: Array<[string, number, number]> = [];
+    const reviewInputs: string[] = [];
     // Resume: issue spotter must not run again; the pending issue is drafted, judged, committed.
     const resumeLlm: LlmClient = {
       async complete(model, prompt) {
@@ -826,17 +945,202 @@ test("runRetro saves checkpoint on abort and resumes to completion", async () =>
           return JSON.stringify(checkpointProposalList.find((p) => p.id === firstJsonId(prompt.user)));
         }
         if (prompt.system.includes("Proposal Reviewer")) {
+          reviewInputs.push(prompt.user);
           return JSON.stringify({ verdict: "pass", reason: "ok" });
         }
         return adoptVerdict;
       },
     };
-    const result = await runRetro(fx.config, { llm: resumeLlm });
+    const result = await runRetro(fx.config, { llm: resumeLlm, onProgress(p) {
+      if (["draft", "review", "judge"].includes(p.phase)) steps.push([p.phase, p.step, p.remainingCalls]);
+    } });
+    assert.equal(reviewInputs.length, 1);
+    assert.match(reviewInputs[0]!, /timeout running full suite/);
+    assert.doesNotMatch(reviewInputs[0]!, /sess-late|late-arrival-only/);
+    assert.deepEqual(loadState(fx.config.stateFile).processedSessions, { [sessionPath]: originalMtime });
+    assert.equal(cp.sessionSnapshot?.digests[0]?.sessionId, "sess-abc");
+    assert.deepEqual(cp.sessionSnapshot?.processedMap, { [sessionPath]: originalMtime });
+    assert.deepEqual(steps, [["draft", 5, 3], ["review", 6, 2], ["judge", 7, 1]]);
     assert.equal(result.adopted.length, 2);
     assert.equal(result.proposalsReceived, 2);
     assert.equal(loadCheckpoint(fx.config.stateFile), null);
     assert.ok(loadState(fx.config.stateFile).lastRunIso);
     assert.equal(getRecentCommits(fx.harnessRepo, 10).length, 3);
+    const next = await runRetro(fx.config, { llm: { async complete(_model, prompt) {
+      assert.match(prompt.user, /late-arrival-only/);
+      return "[]";
+    } } });
+    assert.equal(next.sessionsScanned, 1);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("late review cancellation preserves checkpoint bytes, cursor, and HEAD", async (t) => {
+  for (const point of ["review await", "review callback", "rejection progress", "judge dispatch"] as const) {
+    await t.test(point, async () => {
+      const fx = setupFixture();
+      try {
+        const controller = new AbortController();
+        const cpPath = checkpointPathFor(fx.stateFile);
+        const initialHead = runGit(fx.harnessRepo, ["rev-parse", "HEAD"]);
+        const stop = new Error(`cancel at ${point}`);
+        let checkpointBytes = "";
+        let reviewEvents = 0;
+        let rejectionEvents = 0;
+        let judgeCalls = 0;
+        const verdict = point === "judge dispatch" ? "pass" : "reject";
+        const inner = reviewStageLlm(checkpointProposalList[0]!, JSON.stringify({ verdict, reason: "Verified." }), adoptVerdict);
+        await assert.rejects(() => runRetro(fx.config, {
+          signal: controller.signal,
+          llm: { async complete(model, prompt) {
+            if (prompt.system.includes("Proposal Reviewer")) {
+              checkpointBytes = fs.readFileSync(cpPath, "utf8");
+              if (point === "review await") controller.abort(stop);
+            }
+            if (prompt.system.includes("independent Judge")) judgeCalls++;
+            return inner.complete(model, prompt);
+          } },
+          onDiscussion(event) {
+            if (event.type === "review") {
+              reviewEvents++;
+              if (point === "review callback") controller.abort(stop);
+            }
+          },
+          onProgress(progress) {
+            if (progress.label.startsWith("rejected ")) rejectionEvents++;
+            if ((point === "rejection progress" && progress.label.startsWith("rejected ")) ||
+                (point === "judge dispatch" && progress.phase === "judge")) {
+              controller.abort(stop);
+            }
+          },
+        }), stop);
+        assert.equal(reviewEvents, point === "review await" ? 0 : 1);
+        assert.equal(rejectionEvents, point === "rejection progress" ? 1 : 0);
+        assert.equal(judgeCalls, 0);
+        assert.equal(runGit(fx.harnessRepo, ["rev-parse", "HEAD"]), initialHead);
+        assert.equal(loadState(fx.stateFile).lastRunIso, null);
+        assert.ok(checkpointBytes);
+        assert.equal(fs.readFileSync(cpPath, "utf8"), checkpointBytes);
+      } finally {
+        fs.rmSync(fx.rootDir, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("review, judge rejection, and adoption writes stop on a changed harness", async (t) => {
+  for (const scenario of ["review rejection", "judge rejection", "adoption", "dirty worktree"] as const) {
+    await t.test(scenario, async () => {
+      const fx = setupFixture();
+      try {
+        const reviewRejects = scenario === "review rejection";
+        const judgeRejects = scenario === "judge rejection";
+        const inner = reviewStageLlm(checkpointProposalList[0]!,
+          JSON.stringify({ verdict: reviewRejects ? "reject" : "pass", reason: "Checked." }),
+          judgeRejects ? JSON.stringify({ verdict: "reject", reason: "Not needed." }) : adoptVerdict);
+        let externalHead = "";
+        const agentsPath = path.join(fx.harnessRepo, "AGENTS.md");
+        const localPath = path.join(fx.harnessRepo, "external-local.txt");
+        const decisionsPath = path.join(fx.harnessRepo, "DECISIONS.md");
+        const decisionsBefore = fs.readFileSync(decisionsPath, "utf8");
+        await assert.rejects(() => runRetro(fx.config, {
+          llm: inner,
+          onDiscussion(event) {
+            if (event.type !== (reviewRejects ? "review" : "verdict")) return;
+            if (scenario === "dirty worktree") {
+              fs.writeFileSync(localPath, "preserve this untracked file\n");
+            } else {
+              fs.writeFileSync(agentsPath, "# External change\n");
+              runGit(fx.harnessRepo, ["add", "AGENTS.md"]);
+              runGit(fx.harnessRepo, ["commit", "-m", "external: changed the harness"]);
+            }
+            externalHead = runGit(fx.harnessRepo, ["rev-parse", "HEAD"]);
+          },
+        }), scenario === "dirty worktree" ? /uncommitted changes/ : /Harness HEAD changed/);
+        assert.ok(externalHead);
+        assert.equal(runGit(fx.harnessRepo, ["rev-parse", "HEAD"]), externalHead);
+        if (scenario === "dirty worktree") {
+          assert.equal(fs.readFileSync(localPath, "utf8"), "preserve this untracked file\n");
+          assert.match(fs.readFileSync(agentsPath, "utf8"), /Be concise/);
+        } else {
+          assert.equal(fs.readFileSync(agentsPath, "utf8"), "# External change\n");
+        }
+        assert.equal(fs.readFileSync(decisionsPath, "utf8"), decisionsBefore);
+        assert.equal(loadState(fx.stateFile).lastRunIso, null);
+        assert.ok(loadCheckpoint(fx.stateFile));
+        if (scenario !== "dirty worktree") {
+          await assert.rejects(() => runRetro(fx.config, { llm: inner }), /Harness HEAD changed/);
+          assert.equal(runGit(fx.harnessRepo, ["rev-parse", "HEAD"]), externalHead);
+          assert.equal(loadState(fx.stateFile).lastRunIso, null);
+        }
+      } finally {
+        fs.rmSync(fx.rootDir, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("failed retro writes do not reset files after a competing commit", async (t) => {
+  for (const verdict of ["reject", "pass"]) {
+    await t.test(verdict === "reject" ? "rejection" : "adoption", async () => {
+      const fx = setupFixture();
+      try {
+        // Simulate a competing writer between the preflight and the failed commit.
+        const hooks = path.join(fx.harnessRepo, ".git", "hooks");
+        runGit(fx.harnessRepo, ["config", "core.hooksPath", hooks]);
+        fs.writeFileSync(path.join(hooks, "pre-commit"), [
+          "#!/bin/sh",
+          "set -eu",
+          "previous=$(git rev-parse HEAD)",
+          'competing=$(git commit-tree "${previous}^{tree}" -p "$previous" -m "external: competing commit")',
+          'git update-ref HEAD "$competing" "$previous"',
+          'echo external > external-local.txt',
+          "exit 1",
+          "",
+        ].join("\n"), { mode: 0o755 });
+        const llm = reviewStageLlm(checkpointProposalList[0]!, JSON.stringify({ verdict, reason: "Checked." }), adoptVerdict);
+        await assert.rejects(() => runRetro(fx.config, { llm }), /Harness HEAD changed/);
+        assert.equal(runGit(fx.harnessRepo, ["log", "-1", "--format=%s"]).trim(), "external: competing commit");
+        assert.equal(fs.readFileSync(path.join(fx.harnessRepo, "external-local.txt"), "utf8").trim(), "external");
+        assert.equal(loadState(fx.stateFile).lastRunIso, null);
+      } finally {
+        fs.rmSync(fx.rootDir, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("dry-run benchmarks a revised adoption without writing the sidecar", async () => {
+  const fx = setupFixture();
+  try {
+    const evalDir = path.join(fx.harnessRepo, "evals");
+    fs.mkdirSync(evalDir);
+    fs.writeFileSync(path.join(evalDir, "policy.json"), JSON.stringify({
+      id: "policy", kind: "policy", source: "manual", prompt: "Check parser", mustInclude: ["targeted"],
+    }));
+    const draft = checkpointProposalList[0]!;
+    const revised = { ...draft, content: "# Harness\n\nRun targeted tests.\n" };
+    const llm = reviewStageLlm(draft, JSON.stringify({ verdict: "revise", reason: "Clarify.", proposal: revised }), adoptVerdict);
+    const sidecar = benchStatePathFor(fx.stateFile);
+    const original = '{ "baselineTreeHash": "old", "baselines": {}, "cases": {} }\n';
+    let candidateRuns = 0;
+    for (const exists of [false, true]) {
+      if (exists) fs.writeFileSync(sidecar, original);
+      const result = await runRetro({ ...fx.config, benchmark: { ...fx.config.benchmark, enabled: true } }, {
+        dryRun: true,
+        llm,
+        benchmarkRunner: { async run({ tree }) {
+          if (tree.some((file) => file.path === "AGENTS.md" && file.content === revised.content)) candidateRuns++;
+          return "targeted";
+        } },
+      });
+      assert.equal(result.adopted.length, 1);
+      assert.ok(result.adopted[0]?.benchmarkSummary);
+      if (exists) assert.equal(fs.readFileSync(sidecar, "utf8"), original);
+      else assert.equal(fs.existsSync(sidecar), false);
+    }
+    assert.equal(candidateRuns, 2);
   } finally {
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }
@@ -963,6 +1267,7 @@ test("/retro emits inline handover titles between thinking steps and keeps the c
   try {
     let component: { render(width: number): string[] } | undefined;
     const capturedDuringJudge: string[] = [];
+    const capturedDuringReview: string[] = [];
     const notifications: string[] = [];
     const entries: Array<{ type: string; data: unknown }> = [];
     const appendEntry = (type: string, data: unknown) => entries.push({ type, data });
@@ -973,6 +1278,7 @@ test("/retro emits inline handover titles between thinking steps and keeps the c
       if (body.model === "judge-model-b") {
         const sys = `${body.system ?? ""}\n${body.messages?.[0]?.content ?? ""}`;
         if (sys.includes("Proposal Reviewer")) {
+          capturedDuringReview.push(component?.render(160).join("\n") ?? "");
           return okResponse({
             content: [{ type: "text", text: JSON.stringify({ verdict: "pass", reason: "ok" }) }],
           });
@@ -1015,6 +1321,9 @@ test("/retro emits inline handover titles between thinking steps and keeps the c
     };
 
     await handleRetroCommand("dry-run", ctx, fx.configPath, undefined, appendEntry);
+    assert.equal(capturedDuringReview.length, 2);
+    assert.match(capturedDuringReview[0]!, /judge-model-b waiting for tokens/);
+    assert.match(capturedDuringReview[0]!, /reviewing proposal 1\/2.*judge-model-b \(thinking\).*Esc: stop & save/);
     assert.equal(capturedDuringJudge.length, 2);
     assert.ok(capturedDuringJudge[0]?.includes("judging proposal 1/2"));
     assert.ok(capturedDuringJudge[0]?.includes("Esc: stop & save"));

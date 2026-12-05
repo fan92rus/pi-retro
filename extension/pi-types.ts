@@ -1,4 +1,4 @@
-import { resolveApiKey, type PiAuthResolver } from "./llm.ts";
+import { catalogEndpointDiffers, normalizeBaseUrl, resolveApiKey, type PiAuthResolver } from "./llm.ts";
 import type { PiRegistryModel } from "./setup.ts";
 
 export interface PiResourcesDiscoverResult {
@@ -153,13 +153,13 @@ export function createPiAuthResolver(registry?: PiModelRegistry): PiAuthResolver
     if (!providerId && registry.getAvailable) {
       // Configs written before piProvider existed: match registry by model id + baseUrl.
       const targetId = model.model.toLowerCase();
-      const targetBase = model.baseUrl.replace(/\/+$/, "");
+      const targetBase = normalizeBaseUrl(model.baseUrl);
       const match = registry
         .getAvailable()
         .find(
           (m) =>
             m.id.toLowerCase() === targetId &&
-            (m.baseUrl ?? "").replace(/\/+$/, "") === targetBase,
+            normalizeBaseUrl(m.baseUrl ?? "") === targetBase,
         );
       providerId = match?.provider;
     }
@@ -167,20 +167,22 @@ export function createPiAuthResolver(registry?: PiModelRegistry): PiAuthResolver
       return undefined;
     }
 
-    if (registry.find && registry.getApiKeyAndHeaders) {
-      const found = registry.find(providerId, model.model);
-      if (found) {
-        const auth = await registry.getApiKeyAndHeaders(found);
-        if (!auth.ok) {
-          if (resolveApiKey(model)) {
-            return undefined; // explicit config credentials available
-          }
-          throw new Error(
-            `No pi credentials for provider "${providerId}": ${auth.error ?? "not configured"}. Run /login for that provider or set proposer/judge apiKeyEnv in pi-retro config.`,
-          );
+    const found = registry.find?.(providerId, model.model);
+    // A configured custom endpoint must not get redirected or receive registry credentials.
+    if (catalogEndpointDiffers(found, model.baseUrl)) {
+      return undefined;
+    }
+    if (found && registry.getApiKeyAndHeaders) {
+      const auth = await registry.getApiKeyAndHeaders(found);
+      if (!auth.ok) {
+        if (resolveApiKey(model)) {
+          return undefined; // explicit config credentials available
         }
-        return { apiKey: auth.apiKey, headers: auth.headers, baseUrl: auth.baseUrl };
+        throw new Error(
+          `No pi credentials for provider "${providerId}": ${auth.error ?? "not configured"}. Run /login for that provider or set proposer/judge apiKeyEnv in pi-retro config.`,
+        );
       }
+      return { apiKey: auth.apiKey, headers: auth.headers, baseUrl: auth.baseUrl };
     }
     if (registry.getApiKeyForProvider) {
       const apiKey = await registry.getApiKeyForProvider(providerId);

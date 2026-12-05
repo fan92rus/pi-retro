@@ -29,6 +29,17 @@ export interface PiRequestAuth {
 
 export type PiAuthResolver = (model: ModelConfig) => Promise<PiRequestAuth | undefined>;
 
+export function normalizeBaseUrl(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, "");
+}
+
+/** Virtual models are routed by pi; their catalog URL is not an HTTP endpoint. */
+export function catalogEndpointDiffers(entry: unknown, configuredBaseUrl: string): boolean {
+  const model = entry as { api?: unknown; baseUrl?: unknown } | undefined;
+  return model?.api !== "pi-virtual" && typeof model?.baseUrl === "string" &&
+    normalizeBaseUrl(model.baseUrl) !== normalizeBaseUrl(configuredBaseUrl);
+}
+
 export function resolveApiKey(model: ModelConfig): string | undefined {
   if (model.apiKey && model.apiKey.length > 0) {
     return model.apiKey;
@@ -370,6 +381,7 @@ function isSseResponse(response: Response): boolean {
 
 export const DEFAULT_LLM_TIMEOUT_MS = 120_000;
 export const DEFAULT_LLM_MAX_TOKENS = 16_384;
+export const DEFAULT_LLM_TEMPERATURE = 0.2;
 
 async function readJsonResponse(response: Response, model: ModelConfig): Promise<unknown> {
   if (typeof response.text === "function") {
@@ -404,7 +416,7 @@ export function createFetchLlmClient(
       const apiKey = resolveApiKey(model) ?? piAuth?.apiKey;
       const baseUrl = piAuth?.baseUrl?.trim() || model.baseUrl;
       const maxTokens = model.maxTokens ?? DEFAULT_LLM_MAX_TOKENS;
-      const temperature = model.temperature ?? 0.2;
+      const temperature = model.temperature ?? DEFAULT_LLM_TEMPERATURE;
       const timeoutMs = model.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS;
       const timeoutSignal = AbortSignal.timeout(timeoutMs);
       const signal = externalSignal ? AbortSignal.any([timeoutSignal, externalSignal]) : timeoutSignal;
