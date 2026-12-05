@@ -18,6 +18,14 @@ export interface JudgeVerdict {
   oscillationRisk: "none" | "low" | "high";
 }
 
+/** Adversarial review stage between draft and judge (retro.ts). */
+export interface ReviewVerdict {
+  verdict: "pass" | "revise" | "reject";
+  reason: string;
+  /** Replacement proposal when verdict is "revise"; null otherwise. */
+  proposal: Proposal | null;
+}
+
 /** A generalizable problem found in the sessions (phase 1) — not a solution yet. */
 export interface RetroIssue {
   id: string;
@@ -199,6 +207,75 @@ export function parseJudgeVerdict(rawText: string): JudgeVerdict {
   };
 }
 
+export function parseReviewVerdict(rawText: string): ReviewVerdict {
+  let parsed = extractJson(rawText);
+  if (Array.isArray(parsed) && parsed.length > 0) {
+    parsed = parsed[0];
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Review output must be a JSON object.");
+  }
+  const obj = parsed as Record<string, unknown>;
+  const verdictNorm = typeof obj.verdict === "string" ? obj.verdict.trim().toLowerCase() : "";
+  if (verdictNorm !== "pass" && verdictNorm !== "revise" && verdictNorm !== "reject") {
+    throw new Error(`Invalid review verdict: ${String(obj.verdict)}`);
+  }
+  if (typeof obj.reason !== "string" || obj.reason.trim().length === 0) {
+    throw new Error("Review output missing non-empty 'reason'.");
+  }
+  if (verdictNorm === "revise") {
+    if (!obj.proposal || typeof obj.proposal !== "object" || Array.isArray(obj.proposal)) {
+      throw new Error("Review verdict 'revise' requires a full replacement 'proposal' object.");
+    }
+    return {
+      verdict: "revise",
+      reason: obj.reason.trim(),
+      proposal: proposalFromObject(obj.proposal as Record<string, unknown>),
+    };
+  }
+  return { verdict: verdictNorm, reason: obj.reason.trim(), proposal: null };
+}
+
+/**
+ * Adversarial review between draft and judge: verifies the cited evidence
+ * against the session digests, checks paraphrase-duplication against the
+ * existing harness, and may tighten/consolidate the proposal instead of
+ * letting the judge see a sloppy draft.
+ */
+export function buildReviewPrompt(params: {
+  proposal: Proposal;
+  harnessTreeText: string;
+  gitHistory: string;
+  decisions: string;
+  sessionDigestsText: string;
+}): { system: string; user: string } {
+  const system = [
+    "You are the Proposal Reviewer in pi-retro — an adversarial checker BETWEEN the proposer and the judge. Adopted proposals are auto-committed without human diff review, so your job is to catch weak proposals before the judge wastes a call on them.",
+    "Check the proposal below and return exactly one of:",
+    '- "pass": evidence is real and cited correctly, the change adds genuinely new behavior, and no existing harness file already covers it.',
+    '- "revise": the idea is worth keeping but the draft is flawed (evidence misquoted, content too verbose, overlaps an existing file that should be targeted instead). Return a FULL corrected proposal object under "proposal" — same id, improved content. Never invent session evidence you cannot find in the digests.',
+    '- "reject": the problem is already covered by existing AGENTS.md/skills content (paraphrase counts), the evidence is fabricated or one-off, or the change is out of scope. State the decisive factor in "reason".',
+    "",
+    "HARD RULES:",
+    "1. VERIFY EVIDENCE: every cited session ID/quote must appear in the RECENT SCRUBBED SESSION FRICTION DIGESTS. If the quotes do not exist, that is reject-grade fabrication — unless a correct quote exists in the digests, in which case prefer revise.",
+    "2. CHECK DUPLICATION against the CURRENT HARNESS TREE: if an existing file already states the same rule in different words, the proposal must be revised to target THAT file (action update/expand) or rejected.",
+    "3. SCOPE SAFETY: relative harness-repo path only; never .., absolute paths, .git, or extension source code; never delete DECISIONS.md.",
+    '4. In "revise", the replacement content must be TERSE — no padding, no restating what existing rules already say.',
+    "",
+    "Return ONLY a strict JSON object:",
+    '{ "verdict": "pass" | "revise" | "reject", "reason": "max 2 sentences", "proposal": <full replacement proposal object, or null> }',
+  ].join("\n");
+
+  const user = [
+    "=== PROPOSAL TO REVIEW ===",
+    JSON.stringify(params.proposal, null, 2),
+    "",
+    harnessContextUser(params),
+  ].join("\n");
+
+  return { system, user };
+}
+
 function harnessContextUser(params: {
   harnessTreeText: string;
   gitHistory: string;
@@ -243,7 +320,8 @@ export function buildIssuePrompt(params: {
     "2. An issue must be a GENERAL recurring problem (cross-project), not a one-off task mistake. Merge duplicates.",
     "3. Every issue MUST cite concrete session evidence (session ID + quote/pattern).",
     "4. ANTI-OSCILLATION: Inspect the COMPLETE git history and DECISIONS.md. Do not re-report an issue whose fix was already adopted, nor a previously rejected idea, unless new evidence shows it still recurs.",
-    "5. Describe the problem only — do NOT prescribe a file, action, or solution (that is the proposal phase).",
+    "5. ALREADY COVERED = NO ISSUE: Before reporting an issue, check the CURRENT HARNESS TREE and the content of existing AGENTS.md/skills it names. If an existing rule already states the same point — even in different words — the issue is already covered; do NOT report it. Paraphrase-duplication counts as duplication.",
+    "6. Describe the problem only — do NOT prescribe a file, action, or solution (that is the proposal phase).",
     "6. Return ONLY a strict JSON array of issues (no markdown commentary outside JSON):",
     "[",
     "  {",
@@ -276,6 +354,7 @@ export function buildDraftPrompt(params: {
     "1b. SKILL FORMAT (pi drops anything else silently): a skill is skills/<kebab-name>/SKILL.md starting with frontmatter \"---\\nname: <kebab-name>\\ndescription: <one line: what it does and when to use it>\\n---\\n\". The description is all the agent sees until it opens the skill, so make it state the trigger. Scripts go in skills/<name>/scripts/<file> (shebang first line, invoked by relative path from SKILL.md) and only into a skill that already exists.",
     "2. Allowed actions: \"add\", \"update\", \"expand\", or \"shrink\" (pruning bloat is encouraged).",
     "3. Cite concrete session evidence (session ID + quote/pattern) and explain why the fix is a general rule rather than a one-off patch.",
+    "3b. CONSOLIDATE FIRST: The harness tree above lists every existing file. If an existing skill or AGENTS.md already covers this topic — even partially or in different words — prefer action \"update\"/\"expand\" on THAT file instead of creating a new skill. A new skills/<name>/ directory is the LAST resort: use it only when no existing file covers the topic. Judge rejects new skills that restate existing rules in other words, so a duplicate skill wastes the whole run.",
     "4. ANTI-OSCILLATION RULE: Check the COMPLETE git history and DECISIONS.md. NEVER re-introduce a reverted commit or previously rejected idea unless new session evidence directly addresses the original failure reason.",
     "5. SCOPE SAFETY: Only target relative paths inside the harness repo (never .., absolute paths, .git, or extension source code). Never delete DECISIONS.md.",
     `6. ${tokenEconomyRule(params.agentsMdTokens, params.maxAgentsMdTokens)}`,
@@ -323,8 +402,10 @@ export function buildJudgePrompt(params: {
     "3. Anti-oscillation: Check the COMPLETE git history (including reverts) and DECISIONS.md. Reject if it bounces back toward a reverted commit or previously rejected idea without compelling new evidence addressing the original failure reason.",
     "4. Scope safety: Relative path inside the harness repo, no path traversal, no .git edits, no secrets, no extension self-modification.",
     "5. Token economy & ROI: pi stays lean (~8-10k tokens per call). AGENTS.md is always-on every turn, whereas skills/* and prompts/* are on-demand. Weigh the per-turn token cost against generous expected future savings (a single avoided user correction or tool-error retry saves ~8-10k tokens!) and the bounded past-history check below. Reject verbose prose or low-ROI AGENTS.md additions; favor terse 1-line rules, shrink/pruning edits, or moving specialized workflows to skills/*.",
+    "6. PARAPHRASE DUPLICATION: Read the existing harness files named in the proposal's path neighborhood. If an existing AGENTS.md rule or skill already states the SAME point — even in different words or a different file — REJECT. A rule restated in new words adds context cost without new behavior. Only a genuinely new capability passes.",
+    "7. NEW-SKILL BAR: For action \"add\" with a skills/<name>/ path, the proposal must justify against the EXISTING skills: name at least one existing skill it was checked against and why none covers this. A new skill that overlaps an existing one is rejected even when the wording differs.",
     "",
-    "When in doubt, REJECT. Return ONLY a strict JSON object:",
+    "Be strict: the default verdict is REJECT. Adopt only when the proposal survives ALL SEVEN criteria with concrete evidence, and no existing harness content already covers it. Return ONLY a strict JSON object:",
     '{ "verdict": "adopt" | "reject", "reason": "max 2 sentences; lead with the decisive factor", "oscillationRisk": "none" | "low" | "high" }',
   ].join("\n");
 

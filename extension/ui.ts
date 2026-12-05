@@ -23,7 +23,7 @@ export const DISCUSSION_ENTRY_TYPE = "pi-retro-discussion";
 export interface RetroDiscussionEntryData {
   version: 1;
   timestamp: string;
-  kind: "start" | "issues" | "draft-start" | "draft" | "judge-start" | "verdict" | "skipped";
+  kind: "start" | "issues" | "draft-start" | "draft" | "review" | "judge-start" | "verdict" | "skipped";
   // start
   dryRun?: boolean;
   resumed?: boolean;
@@ -54,6 +54,7 @@ export interface RetroDiscussionEntryData {
   };
   issueTitle?: string;
   verdict?: "adopt" | "reject";
+  reviewVerdict?: "pass" | "revise" | "reject";
   reason?: string;
   oscillationRisk?: string;
   tokenRoiBrief?: string;
@@ -261,6 +262,23 @@ export function renderRetroDiscussion(
       }
     }
     hasMore = Boolean(data.raw || data.proposal.content || (data.proposal.evidence ?? []).length || data.proposal.historyCheck);
+  } else if (data.kind === "review" && data.proposal) {
+    const icon =
+      data.reviewVerdict === "pass"
+        ? theme.fg("success", "✓")
+        : data.reviewVerdict === "revise"
+          ? theme.fg("warning", "✎")
+          : theme.fg("error", "✗");
+    const took = data.durationMs !== undefined ? ` (took ${formatDuration(data.durationMs)})` : "";
+    header = `${icon} ${theme.fg("accent", `Reviewed${counter} — ${data.reviewVerdict ?? "?"}${took}: ${data.proposal.title} (${data.proposal.path})`)}`;
+    pushThinking(data.thinking);
+    if (data.reason) {
+      body.push({ text: `    reason: ${data.reason}` });
+    }
+    if (expanded && data.raw) {
+      pushRaw("raw review output", data.raw);
+    }
+    hasMore = Boolean(data.raw);
   } else if (data.kind === "judge-start" && data.proposal) {
     const modelTag = data.model ? ` (${data.model})` : "";
     header = theme.fg(
@@ -383,6 +401,20 @@ export function discussionEventToEntry(event: RetroDiscussionEvent): RetroDiscus
         thinking: event.thinking,
         durationMs: event.durationMs,
         retries: event.retries,
+      };
+    case "review":
+      return {
+        version: 1,
+        timestamp,
+        kind: "review",
+        index: event.index,
+        total: event.total,
+        proposal: lean(event.proposal),
+        reviewVerdict: event.review.verdict,
+        reason: event.review.reason,
+        raw: event.raw,
+        thinking: event.thinking,
+        durationMs: event.durationMs,
       };
     case "judge-start":
       return {

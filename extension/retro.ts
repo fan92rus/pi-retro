@@ -51,13 +51,16 @@ import {
   buildDraftPrompt,
   buildIssuePrompt,
   buildJudgePrompt,
+  buildReviewPrompt,
   parseIssues,
   parseJudgeVerdict,
   parseProposals,
+  parseReviewVerdict,
   parseSingleProposal,
   type JudgeVerdict,
   type Proposal,
   type RetroIssue,
+  type ReviewVerdict,
 } from "./prompts.ts";
 import {
   estimateHistoricalSavings,
@@ -87,10 +90,12 @@ export {
   parseIssues,
   parseJudgeVerdict,
   parseProposals,
+  parseReviewVerdict,
   parseSingleProposal,
   type JudgeVerdict,
   type Proposal,
   type RetroIssue,
+  type ReviewVerdict,
 } from "./prompts.ts";
 export {
   estimateHistoricalSavings,
@@ -99,7 +104,7 @@ export {
 } from "./roi.ts";
 
 export interface RetroProgress {
-  phase: "collect" | "history" | "issues" | "draft" | "judge" | "bench" | "apply";
+  phase: "collect" | "history" | "issues" | "draft" | "review" | "judge" | "bench" | "apply";
   label: string;
   step: number;
   totalSteps: number;
@@ -118,7 +123,7 @@ export interface RetroProgress {
 }
 
 export interface RetroStreamEvent {
-  phase: "issues" | "draft" | "judge";
+  phase: "issues" | "draft" | "review" | "judge";
   model: string;
   label: string;
   /** "reset" signals the start of a new LLM call; "thinking" / "text" carry streamed tokens. */
@@ -182,6 +187,16 @@ export type RetroDiscussionEvent =
       thinking?: string;
       durationMs?: number;
       retries?: number;
+    }
+  | {
+      type: "review";
+      index: number;
+      total: number;
+      proposal: Proposal;
+      review: ReviewVerdict;
+      raw?: string;
+      thinking?: string;
+      durationMs?: number;
     }
   | {
       type: "judge-start";
@@ -391,7 +406,7 @@ export async function runRetro(
     prompt: LlmPrompt,
     parse: (raw: string) => T,
     meta: {
-      phase: "issues" | "draft" | "judge";
+      phase: "issues" | "draft" | "review" | "judge";
       label: string;
       retryLabel: string;
       step: number;
@@ -588,7 +603,9 @@ export async function runRetro(
 
   const preview = issuePreviewLines(issues);
   let lastOutcome: string | undefined;
-  const totalSteps = 2 + 2 * totalProposals;
+  // Three LLM calls per issue: draft → review → judge.
+  const CALLS_PER_ISSUE = 3;
+  const totalSteps = 2 + CALLS_PER_ISSUE * totalProposals;
 
   if (issues.length > 0) {
     emit({
@@ -598,7 +615,7 @@ export async function runRetro(
         : `found ${issues.length} issue(s) — drafting proposals`,
       step: 1,
       totalSteps,
-      remainingCalls: 2 * issues.length,
+      remainingCalls: CALLS_PER_ISSUE * issues.length,
       preview,
     });
     options.onDiscussion?.({ type: "issues", issues, ...issueMeta });
@@ -618,9 +635,9 @@ export async function runRetro(
     emit({
       phase: "apply",
       label: `${kind} ${completedBefore + index + 1}/${totalProposals}: ${truncateText(title, 60)}`,
-      step: 3 + 2 * index,
+      step: 4 + CALLS_PER_ISSUE * index,
       totalSteps,
-      remainingCalls: 2 * (issues.length - index - 1),
+      remainingCalls: CALLS_PER_ISSUE * (issues.length - index - 1),
       preview,
       outcome: lastOutcome,
     });
@@ -654,7 +671,7 @@ export async function runRetro(
   for (const [issueIndex, issue] of issues.entries()) {
     throwIfAborted();
     const globalIndex = completedBefore + issueIndex;
-    const remaining = 2 * (issues.length - issueIndex);
+    const remaining = CALLS_PER_ISSUE * (issues.length - issueIndex);
 
     // 1. Draft a proposal (solution) addressing this issue.
     options.onDiscussion?.({
@@ -685,7 +702,7 @@ export async function runRetro(
         phase: "draft",
         label: `drafting proposal ${globalIndex + 1}/${totalProposals}: ${truncateText(issue.title, 50)}`,
         retryLabel: "proposer retry (invalid JSON)",
-        step: 2 + 2 * issueIndex,
+        step: 2 + CALLS_PER_ISSUE * issueIndex,
         totalSteps,
         remainingCalls: remaining,
         timeoutMs: config.proposer.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
@@ -752,7 +769,7 @@ export async function runRetro(
       continue;
     }
 
-    const safeProposal: Proposal = { ...proposal, path: normalizedPath };
+    let safeProposal: Proposal = { ...proposal, path: normalizedPath };
 
     // Reuse the tree and history loaded for drafting this issue (disk hasn't changed since draft).
     const currentTree = draftTree;
@@ -776,6 +793,129 @@ export async function runRetro(
       emitDecision(issueIndex, "skipped", safeProposal, reason);
       persistProgress(issueIndex + 1);
       continue;
+    }
+
+    // 2b. Adversarial review stage (fail-closed): verify cited evidence against
+    // the digests, catch paraphrase-duplication, tighten or consolidate before
+    // the judge spends a call on a sloppy draft.
+    let review: ReviewVerdict;
+    let reviewRaw = "";
+    let reviewThinking: string | undefined;
+    let reviewDurationMs = 0;
+    try {
+      const reviewPrompt = buildReviewPrompt({
+        proposal: safeProposal,
+        harnessTreeText: formatHarnessTree(currentTree),
+        gitHistory: currentHistory.gitHistory,
+        decisions: currentHistory.decisions,
+        sessionDigestsText,
+      });
+      const reviewResult = await callJson(config.judge, reviewPrompt, parseReviewVerdict, {
+        phase: "review",
+        label: `reviewing proposal ${globalIndex + 1}/${totalProposals}`,
+        retryLabel: "reviewer retry (invalid JSON)",
+        step: 3 + CALLS_PER_ISSUE * issueIndex,
+        totalSteps,
+        remainingCalls: remaining - 1,
+        timeoutMs: config.judge.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
+        preview,
+        focus: `review: [${safeProposal.action}] ${truncateText(safeProposal.title, 80)}`,
+        outcome: lastOutcome,
+      });
+      review = reviewResult.value;
+      reviewRaw = reviewResult.raw;
+      reviewThinking = reviewResult.thinking;
+      reviewDurationMs = reviewResult.durationMs;
+    } catch (err) {
+      if (signal?.aborted) {
+        throw err;
+      }
+      const reason = `Review failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`;
+      skipped.push({
+        id: safeProposal.id,
+        path: safeProposal.path,
+        title: safeProposal.title,
+        reason,
+      });
+      emitDecision(issueIndex, "skipped", safeProposal, reason);
+      persistProgress(issueIndex + 1);
+      continue;
+    }
+
+    options.onDiscussion?.({
+      type: "review",
+      index: globalIndex + 1,
+      total: totalProposals,
+      proposal: safeProposal,
+      review,
+      raw: reviewRaw,
+      thinking: reviewThinking,
+      durationMs: reviewDurationMs,
+    });
+
+    if (review.verdict === "reject") {
+      emitDecision(issueIndex, "rejected", safeProposal, `Reviewer: ${review.reason}`);
+      let reviewDecisionSha: string | null = null;
+      if (!dryRun) {
+        try {
+          const commit = commitRejection(
+            config.harnessRepo,
+            safeProposal,
+            { verdict: "reject", reason: `Reviewer: ${review.reason}`, oscillationRisk: "low" },
+            config.proposer.model,
+            config.judge.model,
+            nowIso,
+          );
+          reviewDecisionSha = commit.sha;
+        } catch {
+          reviewDecisionSha = null;
+        }
+      }
+      rejected.push({
+        id: safeProposal.id,
+        path: safeProposal.path,
+        title: safeProposal.title,
+        reason: `Reviewer: ${review.reason}`,
+        oscillationRisk: "low",
+        decisionSha: reviewDecisionSha,
+      });
+      persistProgress(issueIndex + 1);
+      continue;
+    }
+
+    if (review.verdict === "revise" && review.proposal) {
+      // Re-validate the replacement through the same scope + budget gates.
+      try {
+        const revised = review.proposal;
+        const resolved = resolveHarnessPath(config.harnessRepo, revised.path);
+        if (isProtectedEvalPath(resolved.relativePath)) {
+          throw new Error("Cannot modify protected evals/ path.");
+        }
+        if (revised.content === null && resolved.relativePath === "DECISIONS.md") {
+          throw new Error("Cannot delete DECISIONS.md.");
+        }
+        validateSkillEdit(resolved.relativePath, revised.content, currentTree);
+        if (
+          resolved.relativePath === "AGENTS.md" &&
+          estimateTokens(revised.content) > config.maxAgentsMdTokens &&
+          estimateTokens(revised.content) >= getFileTokens(currentTree, "AGENTS.md")
+        ) {
+          throw new Error("Revised AGENTS.md exceeds token budget.");
+        }
+        safeProposal = { ...revised, path: resolved.relativePath };
+      } catch {
+        // A broken revision must never slip past the gates — fail closed.
+        const reason = "Reviewer revision failed validation; proposal skipped.";
+        skipped.push({
+          id: safeProposal.id,
+          path: safeProposal.path,
+          title: safeProposal.title,
+          reason,
+        });
+        emitDecision(issueIndex, "skipped", safeProposal, reason);
+        persistProgress(issueIndex + 1);
+        continue;
+      }
     }
 
     const historical = estimateHistoricalSavings(safeProposal, recentSessionsForHistory);
@@ -812,9 +952,9 @@ export async function runRetro(
         phase: "judge",
         label: `judging proposal ${globalIndex + 1}/${totalProposals}`,
         retryLabel: "judge retry (invalid JSON)",
-        step: 3 + 2 * issueIndex,
+        step: 4 + CALLS_PER_ISSUE * issueIndex,
         totalSteps,
-        remainingCalls: remaining - 1,
+        remainingCalls: remaining - 2,
         timeoutMs: config.judge.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
         preview,
         focus: `[${safeProposal.action}] ${safeProposal.title} (${safeProposal.path}) — ${truncateText(safeProposal.rationale, 120)}`,

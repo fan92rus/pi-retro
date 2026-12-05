@@ -20,7 +20,7 @@ import piRetroExtension, {
   type RetroRunEntryData,
 } from "../extension/index.ts";
 import { createFetchLlmClient, extractJson, type LlmClient, type LlmPrompt, type LlmStreamEvent } from "../extension/llm.ts";
-import { estimateHistoricalSavings, formatRetroSummary, parseIssues, parseJudgeVerdict, parseProposals, parseSingleProposal, runRetro, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
+import { estimateHistoricalSavings, formatRetroSummary, parseIssues, parseJudgeVerdict, parseProposals, parseReviewVerdict, parseSingleProposal, runRetro, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
 import { ensureSymlink, modelConfigFromRegistry, setupHarnessRepo } from "../extension/setup.ts";
 
 function setupFixture(): {
@@ -131,6 +131,11 @@ function twoPhaseLlm(
         const id = firstJsonId(prompt.user);
         return JSON.stringify(proposals.find((p) => p.id === id) ?? proposals[0]);
       }
+      if (prompt.system.includes("Proposal Reviewer")) {
+        // Review stage runs on the judge model; default to "pass" so the
+        // judge path under test still runs.
+        return JSON.stringify({ verdict: "pass", reason: "Evidence verified." });
+      }
       const id = firstJsonId(prompt.user);
       const p = proposals.find((x) => x.id === id) ?? proposals[0]!;
       return judgeFn(p, prompt);
@@ -138,7 +143,125 @@ function twoPhaseLlm(
   };
 }
 
+/** LLM whose review stage answers with a fixed verdict for a chosen proposal. */
+function reviewStageLlm(
+  proposal: TestProposal,
+  reviewResponse: string,
+  judgeResponse: string,
+): LlmClient {
+  const issue = { id: proposal.id, title: proposal.title, description: proposal.rationale, evidence: proposal.evidence };
+  return {
+    async complete(model, prompt) {
+      if (model.model === "proposer-model-a") {
+        if (prompt.system.includes("Issue Spotter")) {
+          return JSON.stringify([issue]);
+        }
+        return JSON.stringify(proposal);
+      }
+      if (prompt.system.includes("Proposal Reviewer")) {
+        return reviewResponse;
+      }
+      return judgeResponse;
+    },
+  };
+}
+
 const adoptVerdict = JSON.stringify({ verdict: "adopt", reason: "ok", oscillationRisk: "none" });
+
+test("reviewer reject blocks the proposal before the judge", async () => {
+  const fx = setupFixture();
+  try {
+    const proposal: TestProposal = {
+      id: "dup-skill", action: "add", path: "skills/dup/SKILL.md", title: "Dup skill",
+      rationale: "Restates AGENTS.md", evidence: ["session sess-abc: x"], historyCheck: "none", content: "---\nname: dup\ndescription: Dup.\n---\n# Dup\n",
+    };
+    const llm = reviewStageLlm(
+      proposal,
+      JSON.stringify({ verdict: "reject", reason: "Already covered by AGENTS.md rule 3." }),
+      "NOT VALID JSON — judge must never be called",
+    );
+    const result = await runRetro(fx.config, { dryRun: true, llm });
+    assert.equal(result.adopted.length, 0);
+    assert.equal(result.rejected.length, 1);
+    assert.ok(result.rejected[0]?.reason.startsWith("Reviewer:"), result.rejected[0]?.reason);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("reviewer revise replaces the proposal before the judge sees it", async () => {
+  const fx = setupFixture();
+  try {
+    const proposal: TestProposal = {
+      id: "verbose-rule", action: "update", path: "AGENTS.md", title: "Verbose rule",
+      rationale: "Needs tightening", evidence: ["session sess-abc: y"], historyCheck: "none",
+      content: "# Harness\n\nBe concise.\n- A hugely verbose rule that repeats three paragraphs of context.\n",
+    };
+    const revised: TestProposal = {
+      ...proposal,
+      content: "# Harness\n\nBe concise.\n- One terse rule.\n",
+    };
+    const seenUser: string[] = [];
+    const inner = reviewStageLlm(
+      proposal,
+      JSON.stringify({ verdict: "revise", reason: "Too verbose.", proposal: revised }),
+      JSON.stringify({ verdict: "adopt", reason: "Terse and new.", oscillationRisk: "none" }),
+    );
+    const llm: LlmClient = {
+      async complete(model, prompt, signal) {
+        seenUser.push(prompt.user);
+        return inner.complete(model, prompt, signal);
+      },
+    };
+    const result = await runRetro(fx.config, { dryRun: true, llm });
+    assert.equal(result.adopted.length, 1);
+    // The judge must see the REVISED content, not the verbose draft.
+    assert.ok(
+      seenUser.some((u) => u.includes("One terse rule.") && !u.includes("hugely verbose")),
+      "judge never saw the revised proposal",
+    );
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("parseReviewVerdict accepts pass/reject and validates revise payloads", () => {
+  const pass = parseReviewVerdict(
+    JSON.stringify({ verdict: "PASS", reason: "Evidence verified." }),
+  );
+  assert.equal(pass.verdict, "pass");
+  assert.equal(pass.proposal, null);
+
+  const reject = parseReviewVerdict(
+    JSON.stringify([{ verdict: "reject", reason: "Already covered by AGENTS.md." }]),
+  );
+  assert.equal(reject.verdict, "reject");
+
+  const revision = {
+    id: "tighten-x",
+    action: "update",
+    path: "AGENTS.md",
+    title: "Tighten rule",
+    rationale: "Rationale",
+    evidence: ["session s1: quote"],
+    historyCheck: "checked",
+    content: "rule",
+  };
+  const revise = parseReviewVerdict(
+    JSON.stringify({ verdict: "revise", reason: "Too verbose.", proposal: revision }),
+  );
+  assert.equal(revise.verdict, "revise");
+  assert.equal(revise.proposal?.id, "tighten-x");
+
+  // "revise" without a full proposal object must fail closed.
+  assert.throws(() =>
+    parseReviewVerdict(JSON.stringify({ verdict: "revise", reason: "x" })),
+  );
+  assert.throws(() =>
+    parseReviewVerdict(JSON.stringify({ verdict: "approve", reason: "x" })),
+  );
+  assert.throws(() => parseReviewVerdict(JSON.stringify({ verdict: "pass" })), "missing reason");
+});
 
 test("validateConfig accepts identical proposer and judge models and rejects invalid timeoutMs", () => {
   const cfg = validateConfig({
@@ -619,6 +742,9 @@ test("runRetro saves checkpoint on abort and resumes to completion", async () =>
           }
           return JSON.stringify(checkpointProposalList.find((p) => p.id === firstJsonId(prompt.user)));
         }
+        if (prompt.system.includes("Proposal Reviewer")) {
+          return JSON.stringify({ verdict: "pass", reason: "ok" });
+        }
         judgeCalls++;
         if (judgeCalls === 2) {
           controller.abort();
@@ -646,6 +772,9 @@ test("runRetro saves checkpoint on abort and resumes to completion", async () =>
             throw new Error("issue spotter must not run on resume");
           }
           return JSON.stringify(checkpointProposalList.find((p) => p.id === firstJsonId(prompt.user)));
+        }
+        if (prompt.system.includes("Proposal Reviewer")) {
+          return JSON.stringify({ verdict: "pass", reason: "ok" });
         }
         return adoptVerdict;
       },
@@ -788,8 +917,14 @@ test("/retro emits inline handover titles between thinking steps and keeps the c
     const okResponse = (data: unknown) =>
       ({ ok: true, json: async () => data }) as Response;
     globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; messages?: Array<{ content?: string }> };
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; system?: string; messages?: Array<{ content?: string }> };
       if (body.model === "judge-model-b") {
+        const sys = `${body.system ?? ""}\n${body.messages?.[0]?.content ?? ""}`;
+        if (sys.includes("Proposal Reviewer")) {
+          return okResponse({
+            content: [{ type: "text", text: JSON.stringify({ verdict: "pass", reason: "ok" }) }],
+          });
+        }
         // Capture the live 1-line cancel bar while the judge is running
         capturedDuringJudge.push(component?.render(160).join("\n") ?? "");
         return okResponse({
@@ -833,13 +968,13 @@ test("/retro emits inline handover titles between thinking steps and keeps the c
     assert.ok(capturedDuringJudge[0]?.includes("Esc: stop & save"));
     assert.ok(capturedDuringJudge[1]?.includes("judging proposal 2/2"));
 
-    // Inline handovers appear in order: start -> issues -> (draft-start -> draft -> judge-start -> verdict) x2
+    // Inline handovers appear in order: start -> issues -> (draft-start -> draft -> review -> judge-start -> verdict) x2
     const disc = entries
       .filter((e) => e.type === "pi-retro-discussion")
       .map((e) => e.data as RetroDiscussionEntryData);
     assert.deepEqual(
       disc.map((d) => d.kind),
-      ["start", "issues", "draft-start", "draft", "judge-start", "verdict", "draft-start", "draft", "judge-start", "verdict"],
+      ["start", "issues", "draft-start", "draft", "review", "judge-start", "verdict", "draft-start", "draft", "review", "judge-start", "verdict"],
     );
     const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
     const draftTopicLines = renderRetroDiscussion(
@@ -849,7 +984,7 @@ test("/retro emits inline handover titles between thinking steps and keeps the c
     )!.render(120).join("\n");
     assert.ok(draftTopicLines.includes("Draft topic 1/2: Rule one"));
     const judgeTopicLines = renderRetroDiscussion(
-      { type: "custom", customType: "pi-retro-discussion", data: disc[4] },
+      { type: "custom", customType: "pi-retro-discussion", data: disc[5] },
       { expanded: false },
       theme,
     )!.render(120).join("\n");
@@ -900,6 +1035,15 @@ test("/retro persists the run outcome as a durable transcript entry (completed, 
       okResponse({
         content: [{ type: "text", text: JSON.stringify({ verdict: "reject", reason: "one-off", oscillationRisk: "none" }) }],
       });
+    const judgeModelResponse = (body: { system?: string; messages?: Array<{ content?: string }> }) => {
+      const sys = `${body.system ?? ""}\n${body.messages?.[0]?.content ?? ""}`;
+      if (sys.includes("Proposal Reviewer")) {
+        return okResponse({
+          content: [{ type: "text", text: JSON.stringify({ verdict: "pass", reason: "ok" }) }],
+        });
+      }
+      return judgeResponse();
+    };
     const proposerResponse = (body: { messages?: Array<{ content?: string }> }) => {
       const system = body.messages?.[0]?.content ?? "";
       const user = body.messages?.[1]?.content ?? "";
@@ -913,7 +1057,7 @@ test("/retro persists the run outcome as a durable transcript entry (completed, 
     // 1. Completed dry-run: entry carries the full summary
     globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; messages?: Array<{ content?: string }> };
-      return body.model === "judge-model-b" ? judgeResponse() : proposerResponse(body);
+      return body.model === "judge-model-b" ? judgeModelResponse(body) : proposerResponse(body);
     }) as typeof fetch;
     await handleRetroCommand("dry-run", ctx, fx.configPath, undefined, appendEntry);
     const runs1 = runEntries();
@@ -925,20 +1069,23 @@ test("/retro persists the run outcome as a durable transcript entry (completed, 
 
     // Live discussion stream: start + issues + (draft-start + draft + judge-start + verdict) x2
     const disc1 = discussionEntries();
-    assert.equal(disc1.length, 10);
+    assert.equal(disc1.length, 12);
     assert.equal(disc1[0]?.kind, "start");
     assert.equal(disc1[0]?.sessionsScanned, 1);
     assert.equal(disc1[1]?.kind, "issues");
     assert.equal(disc1[1]?.issues?.length, 2);
     assert.equal(disc1[2]?.kind, "draft-start");
     assert.equal(disc1[3]?.kind, "draft");
-    assert.equal(disc1[4]?.kind, "judge-start");
-    assert.equal(disc1[5]?.kind, "verdict");
-    assert.equal(disc1[5]?.verdict, "reject");
-    assert.equal(disc1[6]?.kind, "draft-start");
-    assert.equal(disc1[7]?.kind, "draft");
-    assert.equal(disc1[8]?.kind, "judge-start");
-    assert.equal(disc1[9]?.kind, "verdict");
+    assert.equal(disc1[4]?.kind, "review");
+    assert.equal(disc1[4]?.reviewVerdict, "pass");
+    assert.equal(disc1[5]?.kind, "judge-start");
+    assert.equal(disc1[6]?.kind, "verdict");
+    assert.equal(disc1[6]?.verdict, "reject");
+    assert.equal(disc1[7]?.kind, "draft-start");
+    assert.equal(disc1[8]?.kind, "draft");
+    assert.equal(disc1[9]?.kind, "review");
+    assert.equal(disc1[10]?.kind, "judge-start");
+    assert.equal(disc1[11]?.kind, "verdict");
 
     // The registered renderers turn entries back into transcript lines
     const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
@@ -975,7 +1122,7 @@ test("/retro persists the run outcome as a durable transcript entry (completed, 
     assert.ok(draftLines.includes("why: R"));
     assert.ok(draftLines.includes("addresses issue: Rule one"));
     const verdictLines = renderRetroDiscussion(
-      { type: "custom", customType: "pi-retro-discussion", data: disc1[5] },
+      { type: "custom", customType: "pi-retro-discussion", data: disc1[6] },
       { expanded: true },
       theme,
     )!.render(120).join("\n");
@@ -988,7 +1135,7 @@ test("/retro persists the run outcome as a durable transcript entry (completed, 
       const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; messages?: Array<{ content?: string }> };
       if (body.model === "judge-model-b") {
         component?.handleInput("escape");
-        return judgeResponse();
+        return judgeModelResponse(body);
       }
       return proposerResponse(body);
     }) as typeof fetch;
@@ -1606,8 +1753,14 @@ test("/retro streams thinking and output live in the TUI and persists thinking i
     const appendEntry = (type: string, data: unknown) => entries.push({ type, data });
 
     globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; messages?: Array<{ content?: string }> };
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; system?: string; messages?: Array<{ content?: string }> };
       if (body.model === "judge-model-b") {
+        const sys = `${body.system ?? ""}\n${body.messages?.[0]?.content ?? ""}`;
+        if (sys.includes("Proposal Reviewer")) {
+          return sseResponse([
+            `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":${JSON.stringify(JSON.stringify({ verdict: "pass", reason: "ok" }))}}}\n\n`,
+          ]);
+        }
         return sseResponse([
           'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Judge checking evidence and token ROI."}}\n\n',
           `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":${JSON.stringify(JSON.stringify({ verdict: "reject", reason: "Not recurring yet.", oscillationRisk: "none" }))}}}\n\n`,

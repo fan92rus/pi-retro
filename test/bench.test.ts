@@ -483,6 +483,9 @@ test("runRetro runs batch benchmark ONCE at end of run and blocks whole batch on
             content: "# Harness\n\nAlways run the full suite.\n",
           });
         }
+        if (prompt.system.includes("Proposal Reviewer")) {
+          return JSON.stringify({ verdict: "pass", reason: "ok" });
+        }
         if (model.model === "judge-b") {
           return JSON.stringify({ verdict: "adopt", reason: "looks fine", oscillationRisk: "none" });
         }
@@ -569,6 +572,9 @@ test("runRetro auto-captures friction eval on adopt and records Benchmark traile
             historyCheck: "none",
             content: "# Harness\n\nBe concise.\n- Run targeted tests before full suite.\n",
           });
+        }
+        if (prompt.system.includes("Proposal Reviewer")) {
+          return JSON.stringify({ verdict: "pass", reason: "ok" });
         }
         if (model.model === "judge-b") {
           return JSON.stringify({ verdict: "adopt", reason: "Good evidence and ROI.", oscillationRisk: "none" });

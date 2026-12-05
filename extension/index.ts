@@ -668,7 +668,10 @@ export async function handleRetroCommand(
       l.length > width ? `${l.slice(0, Math.max(0, width - 1))}…` : l;
 
     const isActiveLlmPhase = () =>
-      progress?.phase === "issues" || progress?.phase === "draft" || progress?.phase === "judge";
+      progress?.phase === "issues" ||
+      progress?.phase === "draft" ||
+      progress?.phase === "review" ||
+      progress?.phase === "judge";
 
     /**
      * Render the live thinking + model output stream inline in the normal read area
