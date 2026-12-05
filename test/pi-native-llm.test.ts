@@ -460,6 +460,62 @@ test("legacy scan skips a same-id catalog entry with a mismatched baseUrl", asyn
   assert.equal(fallbackCalls, 1);
 });
 
+test("key rotated mid-flight is still redacted (dispatch-time snapshot)", async () => {
+  const registry: PiNativeRegistryLike = {
+    find: () => ({}),
+    complete: async () => {
+      // The env var rotates while the request is pending; the key that was
+      // actually SENT must not leak even though resolveApiKey now differs.
+      process.env.PI_RETRO_ROTATE = "rotated-other-key";
+      return {
+        stopReason: "error",
+        errorMessage: "401: key sk-dispatch-original-key rejected",
+        content: [],
+      };
+    },
+  };
+
+  const client = createPiNativeLlmClient(registry, { sessionId: "s" });
+  assert.ok(client);
+  process.env.PI_RETRO_ROTATE = "sk-dispatch-original-key";
+  try {
+    await assert.rejects(
+      () => client.complete({ ...model, apiKeyEnv: "PI_RETRO_ROTATE" }, prompt),
+      (err: Error) => {
+        assert.ok(!err.message.includes("sk-dispatch-original-key"), "dispatch-time key leaked");
+        assert.ok(err.message.includes("[REDACTED_API_KEY]"), "not redacted");
+        return true;
+      },
+    );
+  } finally {
+    delete process.env.PI_RETRO_ROTATE;
+  }
+});
+
+test("key containing a home-path fragment is redacted before pattern rules run", async () => {
+  const key = "sk-/home/user/x7y8z9";
+  const registry: PiNativeRegistryLike = {
+    find: () => ({}),
+    complete: async () => ({
+      stopReason: "error",
+      errorMessage: `401: key '${key}' rejected`,
+      content: [],
+    }),
+  };
+
+  const client = createPiNativeLlmClient(registry, { sessionId: "s" });
+  assert.ok(client);
+  await assert.rejects(
+    () => client.complete({ ...model, apiKey: key }, prompt),
+    (err: Error) => {
+      assert.ok(!err.message.includes("x7y8z9"), "key tail fragment survived");
+      assert.ok(!err.message.includes("sk-/home"), "key head fragment survived");
+      assert.ok(err.message.includes("[REDACTED_API_KEY]"), "not redacted");
+      return true;
+    },
+  );
+});
+
 test("aborted results reject instead of returning partial text", async () => {
   const registry: PiNativeRegistryLike = {
     find: () => ({}),

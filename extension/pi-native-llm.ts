@@ -144,13 +144,16 @@ export function createPiNativeLlmClient(
     ],
   });
 
+  // The credential is resolved ONCE at dispatch time and threaded through
+  // request options and error scrubbing, so a key rotated mid-flight can
+  // never leak: the redaction target is the key that was actually sent.
   const buildOptions = (
     model: ModelConfig,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    explicitKey: string | undefined,
   ): Record<string, unknown> => {
     // Explicit config credentials win over registry-resolved ones,
     // mirroring createFetchLlmClient's precedence.
-    const explicitKey = resolveApiKey(model);
     const timeoutMs = model.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS;
     const signals = signal ? [AbortSignal.timeout(timeoutMs), signal] : [AbortSignal.timeout(timeoutMs)];
     const combinedSignal = signals.length > 1 ? AbortSignal.any(signals) : signals[0]!;
@@ -171,24 +174,30 @@ export function createPiNativeLlmClient(
       .join("");
 
   // Pattern rules in scrubSecrets miss the configured key itself when a
-  // gateway echoes it back as plain text; redact it explicitly too.
-  const scrubText = (text: string, model: ModelConfig): string => {
-    let out = scrubSecrets(text);
-    const explicitKey = resolveApiKey(model);
-    if (explicitKey && out.includes(explicitKey)) {
-      out = out.split(explicitKey).join("[REDACTED_API_KEY]");
+  // gateway echoes it back as plain text; redact it explicitly. Literal
+  // redaction MUST run before the pattern rules: a key containing e.g. a
+  // `/home/<user>/` fragment would otherwise be partially rewritten by
+  // scrubSecrets, breaking the literal match and leaving fragments.
+  const scrubText = (text: string, sentKey: string | undefined): string => {
+    let out = text;
+    if (sentKey) {
+      out = out.split(sentKey).join("[REDACTED_API_KEY]");
     }
-    return out;
+    return scrubSecrets(out);
   };
 
-  const scrubbedError = (err: unknown, model: ModelConfig): Error => {
+  const scrubbedError = (err: unknown, model: ModelConfig, sentKey: string | undefined): Error => {
     const text = err instanceof Error ? err.message : String(err);
     return new Error(
-      `LLM request failed (${model.provider}/${model.model}): ${scrubText(text, model)}`,
+      `LLM request failed (${model.provider}/${model.model}): ${scrubText(text, sentKey)}`,
     );
   };
 
-  const assertOk = (message: PiAssistantMessageLike, model: ModelConfig): void => {
+  const assertOk = (
+    message: PiAssistantMessageLike,
+    model: ModelConfig,
+    sentKey: string | undefined,
+  ): void => {
     if (
       message.stopReason === "error" ||
       message.stopReason === "aborted" ||
@@ -197,7 +206,7 @@ export function createPiNativeLlmClient(
       throw new Error(
         `LLM request failed (${model.provider}/${model.model}): ${scrubText(
           message.errorMessage ?? `stopReason=${message.stopReason ?? "?"}`,
-          model,
+          sentKey,
         )}`,
       );
     }
@@ -224,7 +233,8 @@ export function createPiNativeLlmClient(
           : err;
       }
       const context = buildContext(prompt);
-      const requestOptions = buildOptions(model, signal);
+      const sentKey = resolveApiKey(model);
+      const requestOptions = buildOptions(model, signal, sentKey);
 
       if (onToken && typeof registry.streamSimple === "function") {
         let streamResult: PiAssistantMessageLike;
@@ -240,9 +250,9 @@ export function createPiNativeLlmClient(
           streamResult = await stream.result();
         } catch (err) {
           // Provider rejections can echo request credentials; scrub before surfacing.
-          throw scrubbedError(err, model);
+          throw scrubbedError(err, model, sentKey);
         }
-        assertOk(streamResult, model);
+        assertOk(streamResult, model, sentKey);
         return textOf(streamResult);
       }
 
@@ -250,9 +260,9 @@ export function createPiNativeLlmClient(
       try {
         result = await registry.complete!(piModel, context, requestOptions);
       } catch (err) {
-        throw scrubbedError(err, model);
+        throw scrubbedError(err, model, sentKey);
       }
-      assertOk(result, model);
+      assertOk(result, model, sentKey);
       return textOf(result);
     },
   };
