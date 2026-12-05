@@ -318,40 +318,45 @@ test("parseReviewVerdict accepts pass/reject and validates revise payloads", () 
   assert.throws(() => parseReviewVerdict(JSON.stringify({ verdict: "pass" })), "missing reason");
 });
 
-test("review declines changed IDs, omitted or blank evidence, and conflicting verdicts before judging", async () => {
+test("review declines changed IDs, omitted or blank evidence, and conflicting verdicts before judging", async (t) => {
   const proposal = checkpointProposalList[0]!;
   const revise = (replacement: object) => JSON.stringify({ verdict: "revise", reason: "Tighten.", proposal: replacement });
   const { evidence: _evidence, ...withoutEvidence } = proposal;
-  const pass = JSON.stringify({ verdict: "pass", reason: "yes" });
-  const reject = JSON.stringify({ verdict: "reject", reason: "no" });
+  const pass = { verdict: "pass", reason: "yes" };
+  const reject = { verdict: "reject", reason: "no" };
+  const concatenated = `${JSON.stringify(pass)}\n${JSON.stringify(reject)}`;
+  const fence = (text: string) => ["```json", text, "```"].join("\n");
   const invalid = [
-    [`\`\`\`json\n${pass}\n\`\`\`\n${reject}`, /one valid JSON verdict/],
-    [`${pass}\n${reject}`, /one valid JSON verdict/],
-    [revise({ ...proposal, id: "different" }), /draft ID/],
-    [revise(withoutEvidence), /nonempty evidence/],
-    [revise({ ...proposal, evidence: ["  "] }), /nonempty evidence/],
-    [JSON.stringify([{ verdict: "pass", reason: "yes" }, { verdict: "reject", reason: "no" }]), /one verdict/],
+    ["concatenated verdicts", concatenated, /one valid JSON verdict/],
+    ["concatenated verdicts inside one fence", fence(concatenated), /one valid JSON verdict/],
+    ["verdict after a closed fence", `${fence(JSON.stringify(pass))}\n${JSON.stringify(reject)}`, /one valid JSON verdict/],
+    ["multiple verdicts in an array", JSON.stringify([pass, reject]), /one verdict/],
+    ["changed ID", revise({ ...proposal, id: "different" }), /draft ID/],
+    ["omitted evidence", revise(withoutEvidence), /nonempty evidence/],
+    ["blank evidence", revise({ ...proposal, evidence: ["  "] }), /nonempty evidence/],
   ] as const;
   const fx = setupFixture();
   try {
-    for (const [response, error] of invalid) {
-      let judgeCalls = 0;
-      let reviewCalls = 0;
-      const inner = reviewStageLlm(proposal, response, adoptVerdict);
-      const result = await runRetro(fx.config, {
-        dryRun: true,
-        llm: { async complete(model, prompt) {
-          if (prompt.system.includes("independent Judge")) judgeCalls++;
-          if (prompt.system.includes("Proposal Reviewer")) reviewCalls++;
-          return inner.complete(model, prompt);
-        } },
+    for (const [name, response, error] of invalid) {
+      await t.test(name, async () => {
+        let judgeCalls = 0;
+        let reviewCalls = 0;
+        const inner = reviewStageLlm(proposal, response, adoptVerdict);
+        const result = await runRetro(fx.config, {
+          dryRun: true,
+          llm: { async complete(model, prompt) {
+            if (prompt.system.includes("independent Judge")) judgeCalls++;
+            if (prompt.system.includes("Proposal Reviewer")) reviewCalls++;
+            return inner.complete(model, prompt);
+          } },
+        });
+        assert.equal(judgeCalls, 0);
+        assert.equal(reviewCalls, 3, "invalid verdict persists through both repair attempts");
+        assert.equal(result.adopted.length + result.rejected.length, 0);
+        assert.equal(result.skipped.length, 1);
+        assert.equal(result.skipped[0]?.id, proposal.id);
+        assert.match(result.skipped[0]!.reason, error);
       });
-      assert.equal(judgeCalls, 0, response);
-      assert.equal(reviewCalls, 3, "invalid verdict persists through both repair attempts");
-      assert.equal(result.adopted.length + result.rejected.length, 0);
-      assert.equal(result.skipped.length, 1);
-      assert.equal(result.skipped[0]?.id, proposal.id);
-      assert.throws(() => parseReviewVerdict(response, proposal.id), error);
     }
   } finally {
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
@@ -1175,9 +1180,19 @@ test("abort at saving state does not interrupt finalization after adoption", asy
     });
     assert.ok(controller.signal.aborted);
     assert.equal(result.adopted.length, 1);
+    const committedHead = runGit(fx.harnessRepo, ["rev-parse", "HEAD"]).trim();
     assert.equal(result.adopted[0]?.sha, runGit(fx.harnessRepo, ["rev-parse", "--short", "HEAD"]).trim());
-    assert.equal(loadState(fx.stateFile).lastRunIso, nowIso);
+    const state = loadState(fx.stateFile);
+    assert.equal(state.lastRunIso, nowIso);
+    assert.equal(state.runs?.at(-1)?.adopted, 1);
     assert.equal(loadCheckpoint(fx.stateFile), null);
+
+    const next = await runRetro(fx.config, {
+      llm: { async complete() { assert.fail("the next run must not reprocess the adopted session"); } },
+    });
+    assert.equal(next.sessionsScanned, 0);
+    assert.deepEqual(next.adopted, []);
+    assert.equal(runGit(fx.harnessRepo, ["rev-parse", "HEAD"]).trim(), committedHead);
   } finally {
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }
