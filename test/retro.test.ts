@@ -225,6 +225,48 @@ test("reviewer revise replaces the proposal before the judge sees it", async () 
   }
 });
 
+test("reviewer revise with an invalid replacement is skipped before the judge", async () => {
+  const fx = setupFixture();
+  try {
+    const proposal: TestProposal = {
+      id: "bad-revise", action: "update", path: "AGENTS.md", title: "Verb rule",
+      rationale: "R", evidence: ["session sess-abc: y"], historyCheck: "none",
+      content: "# Harness\n\nBe concise.\n- A hugely verbose rule.\n",
+    };
+    // The reviewer "improves" the proposal into an INVALID skill file (no
+    // frontmatter) — the replacement must fail the scope gates and be
+    // skipped WITHOUT ever reaching the judge.
+    const brokenRevision: TestProposal = {
+      ...proposal,
+      path: "skills/broken/SKILL.md",
+      action: "add",
+      content: "# Broken\n\nNo frontmatter at all.\n",
+    };
+    let judgeCalls = 0;
+    const inner = reviewStageLlm(
+      proposal,
+      JSON.stringify({ verdict: "revise", reason: "Tighten.", proposal: brokenRevision }),
+      "NOT VALID JSON — judge must never be called",
+    );
+    const llm: LlmClient = {
+      async complete(model, prompt, signal) {
+        if (!prompt.system.includes("Proposal Reviewer") && model.model !== "proposer-model-a") {
+          judgeCalls++;
+        }
+        return inner.complete(model, prompt, signal);
+      },
+    };
+    const result = await runRetro(fx.config, { dryRun: true, llm });
+    assert.equal(judgeCalls, 0, "judge was called with an invalid revision");
+    assert.equal(result.adopted.length, 0);
+    assert.equal(result.rejected.length, 0);
+    assert.equal(result.skipped.length, 1);
+    assert.ok(result.skipped[0]?.reason.includes("failed validation"), result.skipped[0]?.reason);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
 test("parseReviewVerdict accepts pass/reject and validates revise payloads", () => {
   const pass = parseReviewVerdict(
     JSON.stringify({ verdict: "PASS", reason: "Evidence verified." }),

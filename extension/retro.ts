@@ -132,6 +132,8 @@ export interface RetroStreamEvent {
 }
 
 const MAX_LEDGER_RUNS = 100;
+/** Three LLM calls per issue: draft → review → judge. */
+const CALLS_PER_ISSUE = 3;
 
 export interface RetroRunOptions {
   dryRun?: boolean;
@@ -341,11 +343,11 @@ export async function runRetro(
   }
 
   const checkpoint = dryRun ? null : loadCheckpoint(config.stateFile);
-  // Calls = 1 issue-spotter + (draft + judge) per issue. With 0 = unlimited the
+  // Calls = 1 issue-spotter + (draft + review + judge) per issue. With 0 = unlimited the
   // issue count is unknown until the spotter returns, so estimate only that call.
   const cap = config.maxProposalsPerRun;
-  const initialCallEstimate = 1 + (cap > 0 ? 2 * cap : 0);
-  const preIssuesRemaining = checkpoint ? 2 * checkpoint.pending.length : initialCallEstimate;
+  const initialCallEstimate = 1 + (cap > 0 ? CALLS_PER_ISSUE * cap : 0);
+  const preIssuesRemaining = checkpoint ? CALLS_PER_ISSUE * checkpoint.pending.length : initialCallEstimate;
   emit({
     phase: "collect",
     label: checkpoint ? "collecting sessions (resume)" : "collecting sessions",
@@ -603,8 +605,6 @@ export async function runRetro(
 
   const preview = issuePreviewLines(issues);
   let lastOutcome: string | undefined;
-  // Three LLM calls per issue: draft → review → judge.
-  const CALLS_PER_ISSUE = 3;
   const totalSteps = 2 + CALLS_PER_ISSUE * totalProposals;
 
   if (issues.length > 0) {
@@ -776,8 +776,8 @@ export async function runRetro(
     const currentHistory = draftHistory;
 
     // 1b. Enforce configurable always-on AGENTS.md token budget (allow shrink if already over budget)
-    const beforeTokens = getFileTokens(currentTree, safeProposal.path);
-    const afterTokens = estimateTokens(safeProposal.content);
+    let beforeTokens = getFileTokens(currentTree, safeProposal.path);
+    let afterTokens = estimateTokens(safeProposal.content);
     if (
       safeProposal.path === "AGENTS.md" &&
       afterTokens > config.maxAgentsMdTokens &&
@@ -903,6 +903,10 @@ export async function runRetro(
           throw new Error("Revised AGENTS.md exceeds token budget.");
         }
         safeProposal = { ...revised, path: resolved.relativePath };
+        // Recompute the ROI inputs for the FINAL proposal — the judge must
+        // price the replacement, not the discarded draft.
+        beforeTokens = getFileTokens(currentTree, safeProposal.path);
+        afterTokens = estimateTokens(safeProposal.content);
       } catch {
         // A broken revision must never slip past the gates — fail closed.
         const reason = "Reviewer revision failed validation; proposal skipped.";
@@ -1060,7 +1064,7 @@ export async function runRetro(
         emit({
           phase: "bench",
           label: `benchmarking candidate harness (${stagedAdopted.length} change(s), ${selectedEvals.length} eval(s), ${tier})`,
-          step: 2 + 2 * totalProposals,
+          step: 2 + CALLS_PER_ISSUE * totalProposals,
           totalSteps,
           remainingCalls: 0,
           preview,
@@ -1231,8 +1235,8 @@ export async function runRetro(
   emit({
     phase: "apply",
     label: dryRun ? "summarizing dry-run" : "saving state",
-    step: 2 + 2 * totalProposals,
-    totalSteps: 2 + 2 * totalProposals,
+    step: 2 + CALLS_PER_ISSUE * totalProposals,
+    totalSteps: 2 + CALLS_PER_ISSUE * totalProposals,
     remainingCalls: 0,
     preview,
     outcome: lastOutcome,
