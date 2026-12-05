@@ -24,6 +24,11 @@
       "./index.ts"
     ]
   },
+  "omp": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
   "scripts": {
     "setup": "node scripts/setup.ts",
     "init-harness": "node scripts/init-harness.ts",

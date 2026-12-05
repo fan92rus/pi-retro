@@ -8,6 +8,8 @@ import {
   type HarnessRunner,
 } from "./bench.ts";
 import {
+  defaultAgentPath,
+  isOhMyPi,
   loadConfig,
   loadState,
   resolveConfigPath,
@@ -48,7 +50,6 @@ import {
 import { formatPayback } from "./roi.ts";
 import { countSessions } from "./sessions.ts";
 import {
-  DEFAULT_HARNESS_REPO,
   defaultAgentsSymlinkPath,
   ensureSymlink,
   formatRegistryModelOption,
@@ -258,7 +259,11 @@ export async function handleRetroSetup(
   }
 
   // 1. Harness repo + optional external git remote
-  const harnessInput = await inputWithDefault(ui, "Harness git repo path", DEFAULT_HARNESS_REPO);
+  const harnessInput = await inputWithDefault(
+    ui,
+    "Harness git repo path",
+    defaultAgentPath("pi-retro-harness"),
+  );
   if (harnessInput === undefined) {
     ui.notify("Setup cancelled.", "warning");
     return;
@@ -298,15 +303,18 @@ export async function handleRetroSetup(
 
   // 4. Initialize harness repo & write config
   const harnessResult = setupHarnessRepo(harnessInput, remoteUrl || undefined);
-  const rawConfig = {
+  const rawConfig: Record<string, unknown> = {
     harnessRepo: harnessResult.harnessRepo,
-    sessionsDir: "~/.pi/agent/sessions",
-    stateFile: "~/.pi/agent/pi-retro-state.json",
+    sessionsDir: defaultAgentPath("sessions"),
+    stateFile: defaultAgentPath("pi-retro-state.json"),
     proposer,
     judge,
     maxProposalsPerRun: 0,
     maxExcerptChars: 500,
   };
+  if (isOhMyPi()) {
+    rawConfig.benchmark = { piCommand: "omp" };
+  }
   validateConfig(rawConfig);
 
   fs.mkdirSync(path.dirname(resolvedConfigPath), { recursive: true });
@@ -314,9 +322,10 @@ export async function handleRetroSetup(
 
   // 5. Optional AGENTS.md symlink
   let agentsNote = "";
+  const agentsPromptTarget = agentsLinkPath ?? defaultAgentPath("AGENTS.md");
   const linkAgents = await ui.confirm(
     "Link AGENTS.md",
-    `Symlink ~/.pi/agent/AGENTS.md -> ${path.join(harnessResult.harnessRepo, "AGENTS.md")}?`,
+    `Symlink ${agentsPromptTarget} -> ${path.join(harnessResult.harnessRepo, "AGENTS.md")}?`,
   );
   if (linkAgents) {
     const linkTarget = agentsLinkPath ?? defaultAgentsSymlinkPath();
@@ -354,7 +363,7 @@ export async function handleConfigureTool(
   const harnessPath =
     typeof params.harnessRepo === "string" && params.harnessRepo.trim().length > 0
       ? params.harnessRepo.trim()
-      : DEFAULT_HARNESS_REPO;
+      : defaultAgentPath("pi-retro-harness");
   const remoteUrl =
     typeof params.remoteUrl === "string" && params.remoteUrl.trim().length > 0
       ? params.remoteUrl.trim()
@@ -362,16 +371,16 @@ export async function handleConfigureTool(
 
   const harnessResult = setupHarnessRepo(harnessPath, remoteUrl);
 
-  const rawConfig = {
+  const rawConfig: Record<string, unknown> = {
     harnessRepo: harnessResult.harnessRepo,
     sessionsDir:
       typeof params.sessionsDir === "string" && params.sessionsDir.trim().length > 0
         ? params.sessionsDir.trim()
-        : "~/.pi/agent/sessions",
+        : defaultAgentPath("sessions"),
     stateFile:
       typeof params.stateFile === "string" && params.stateFile.trim().length > 0
         ? params.stateFile.trim()
-        : "~/.pi/agent/pi-retro-state.json",
+        : defaultAgentPath("pi-retro-state.json"),
     proposer: params.proposer,
     judge: params.judge,
     maxProposalsPerRun:
@@ -383,6 +392,9 @@ export async function handleConfigureTool(
     maxHistoryCheckSessions:
       typeof params.maxHistoryCheckSessions === "number" ? params.maxHistoryCheckSessions : 10,
   };
+  if (isOhMyPi()) {
+    rawConfig.benchmark = { piCommand: "omp" };
+  }
 
   const validated = validateConfig(rawConfig);
   fs.mkdirSync(path.dirname(resolvedConfigPath), { recursive: true });

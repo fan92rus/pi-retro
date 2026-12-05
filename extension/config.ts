@@ -79,6 +79,63 @@ export const DEFAULT_BENCHMARK_MAX_FRICTION_SAMPLES = 20;
 export const DEFAULT_BENCHMARK_PI_COMMAND = "pi";
 export const DEFAULT_BENCHMARK_TIMEOUT_MS = 120_000;
 
+/**
+ * Detect whether pi-retro is running under oh-my-pi (`omp`) rather than upstream `pi`.
+ * Pure & injectable for testing; leaves normal `pi` completely unaffected.
+ */
+export function isOhMyPi(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv,
+): boolean {
+  const agentDir = env.PI_CODING_AGENT_DIR?.trim();
+  if (agentDir && /(^|[\\/])\.omp([\\/]|$)/.test(agentDir)) {
+    return true;
+  }
+  if (env.OMP_AGENT_DIR?.trim() || env.OMP_HOME?.trim()) {
+    return true;
+  }
+  for (const arg of argv.slice(0, 2)) {
+    if (!arg) {
+      continue;
+    }
+    const base = path.basename(arg).toLowerCase().replace(/\.(exe|cmd|bat|mjs|cjs|js|ts)$/, "");
+    if (base === "omp" || /@oh-my-pi[\\/]|[\\/]oh-my-pi([\\/]|$)/i.test(arg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Active agent directory (`PI_CODING_AGENT_DIR` > `~/.omp/agent` on omp > `~/.pi/agent`). */
+export function defaultAgentDir(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv,
+): string {
+  const override = env.PI_CODING_AGENT_DIR?.trim();
+  if (override) {
+    return override;
+  }
+  return isOhMyPi(env, argv) ? "~/.omp/agent" : "~/.pi/agent";
+}
+
+/** Join a subpath under the active agent directory, preserving `~/` when portable. */
+export function defaultAgentPath(
+  subpath: string,
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv,
+): string {
+  const base = defaultAgentDir(env, argv).replace(/[\\/]+$/, "");
+  return base.startsWith("~/") || base === "~" ? `${base}/${subpath}` : path.join(base, subpath);
+}
+
+/** Default CLI binary for headless benchmarks (`"omp"` on oh-my-pi, `"pi"` otherwise). */
+export function defaultPiCommand(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv,
+): string {
+  return isOhMyPi(env, argv) ? "omp" : DEFAULT_BENCHMARK_PI_COMMAND;
+}
+
 export function expandHome(filePath: string): string {
   if (filePath === "~") {
     return os.homedir();
@@ -168,7 +225,7 @@ export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
   // Default: harness repo lives next to the config file (e.g. ~/.pi/agent/pi-retro-harness).
   let harnessRepo = configPath
     ? path.join(path.dirname(path.resolve(expandHome(configPath))), "pi-retro-harness")
-    : DEFAULT_HARNESS_REPO;
+    : defaultAgentPath("pi-retro-harness");
   if (raw.harnessRepo !== undefined) {
     if (typeof raw.harnessRepo !== "string" || raw.harnessRepo.trim().length === 0) {
       throw new Error("Invalid config.harnessRepo: expected a non-empty path string.");
@@ -267,7 +324,7 @@ export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
     maxCasesPerRun: DEFAULT_BENCHMARK_MAX_CASES,
     autoCaptureFriction: DEFAULT_BENCHMARK_AUTO_CAPTURE_FRICTION,
     maxFrictionSamples: DEFAULT_BENCHMARK_MAX_FRICTION_SAMPLES,
-    piCommand: DEFAULT_BENCHMARK_PI_COMMAND,
+    piCommand: defaultPiCommand(),
     timeoutMs: DEFAULT_BENCHMARK_TIMEOUT_MS,
   };
   if (raw.benchmark !== undefined) {
@@ -348,7 +405,7 @@ export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
 }
 
 export function resolveConfigPath(configPath?: string): string {
-  const target = configPath ?? process.env.PI_RETRO_CONFIG ?? DEFAULT_CONFIG_PATH;
+  const target = configPath ?? process.env.PI_RETRO_CONFIG ?? defaultAgentPath("pi-retro.json");
   return path.resolve(expandHome(target));
 }
 

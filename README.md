@@ -20,6 +20,8 @@ pi install git:github.com/lifetime42/pi-retro
 
 *(For local development, you can also load directly via `pi --extension ~/pi-retro/extension/index.ts` or symlink `~/.pi/agent/extensions/pi-retro` → `~/pi-retro/extension`.)*
 
+*(Using **[oh-my-pi](https://github.com/can1357/oh-my-pi)**? Install via `omp plugin install @lifetime42/pi-retro` or `omp -e /path/to/pi-retro` — `pi-retro` auto-detects `omp`, defaults to `~/.omp/agent` and `omp` for benchmarks, and copies `omp`'s `config.yml`/`models.yml`/`agent.db` into isolated benchmark runs.)*
+
 ### 2. Configure inside `pi`
 
 Run `/retro setup` inside `pi` to pick your **Proposer** and **Judge** models directly from `pi`'s model list (just like `/model`), set your harness repo path (default `~/.pi/agent/pi-retro-harness`), add an optional external git remote, and link `AGENTS.md`:

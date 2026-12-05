@@ -1,9 +1,11 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import {
+  defaultAgentDir,
+  defaultAgentPath,
+  expandHome,
   resolveConfigPath,
   validateConfig,
   type LlmProvider,
@@ -142,8 +144,8 @@ async function runInteractiveSetup(): Promise<void> {
     // 3. Write config
     const rawConfig = {
       harnessRepo: harnessResult.harnessRepo,
-      sessionsDir: "~/.pi/agent/sessions",
-      stateFile: "~/.pi/agent/pi-retro-state.json",
+      sessionsDir: defaultAgentPath("sessions"),
+      stateFile: defaultAgentPath("pi-retro-state.json"),
       proposer,
       judge,
       maxProposalsPerRun: 0,
@@ -171,14 +173,15 @@ async function runInteractiveSetup(): Promise<void> {
     }
 
     // 4. Optional pi symlinks
+    const agentDirDisplay = defaultAgentDir();
     const shouldLink = await askYesNo(
       rl,
-      "\nCreate symlinks in ~/.pi/agent/ (extension + AGENTS.md)?",
+      `\nCreate symlinks in ${agentDirDisplay}/ (extension + AGENTS.md)?`,
       true,
     );
 
     if (shouldLink) {
-      const piAgentDir = path.join(os.homedir(), ".pi", "agent");
+      const piAgentDir = path.resolve(expandHome(agentDirDisplay));
       const extLink = path.join(piAgentDir, "extensions", "pi-retro");
       const agentsLink = path.join(piAgentDir, "AGENTS.md");
 

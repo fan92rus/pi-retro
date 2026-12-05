@@ -1,9 +1,14 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_HARNESS_REPO, expandHome, type LlmProvider, type ModelConfig } from "./config.ts";
+import {
+  DEFAULT_HARNESS_REPO,
+  defaultAgentPath,
+  expandHome,
+  type LlmProvider,
+  type ModelConfig,
+} from "./config.ts";
 
 const TEMPLATE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "harness-template");
 
@@ -257,5 +262,5 @@ export function ensureSymlink(
 }
 
 export function defaultAgentsSymlinkPath(): string {
-  return path.join(os.homedir(), ".pi", "agent", "AGENTS.md");
+  return path.resolve(expandHome(defaultAgentPath("AGENTS.md")));
 }
