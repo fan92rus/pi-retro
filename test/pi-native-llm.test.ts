@@ -466,10 +466,12 @@ test("key rotated mid-flight is still redacted (dispatch-time snapshot)", async 
     complete: async () => {
       // The env var rotates while the request is pending; the key that was
       // actually SENT must not leak even though resolveApiKey now differs.
-      process.env.PI_RETRO_ROTATE = "rotated-other-key";
+      process.env.PI_RETRO_ROTATE = "rotated-other-opaque";
       return {
         stopReason: "error",
-        errorMessage: "401: key sk-dispatch-original-key rejected",
+        // No `sk-` prefix: scrubSecrets' pattern rules must NOT mask this,
+        // so the test only passes when the dispatch-time snapshot redacts it.
+        errorMessage: "401: key dispatch-original-opaque rejected",
         content: [],
       };
     },
@@ -477,12 +479,12 @@ test("key rotated mid-flight is still redacted (dispatch-time snapshot)", async 
 
   const client = createPiNativeLlmClient(registry, { sessionId: "s" });
   assert.ok(client);
-  process.env.PI_RETRO_ROTATE = "sk-dispatch-original-key";
+  process.env.PI_RETRO_ROTATE = "dispatch-original-opaque";
   try {
     await assert.rejects(
       () => client.complete({ ...model, apiKeyEnv: "PI_RETRO_ROTATE" }, prompt),
       (err: Error) => {
-        assert.ok(!err.message.includes("sk-dispatch-original-key"), "dispatch-time key leaked");
+        assert.ok(!err.message.includes("dispatch-original-opaque"), "dispatch-time key leaked");
         assert.ok(err.message.includes("[REDACTED_API_KEY]"), "not redacted");
         return true;
       },
