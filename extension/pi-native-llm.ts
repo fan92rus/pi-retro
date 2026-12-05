@@ -170,6 +170,24 @@ export function createPiNativeLlmClient(
       .map((part) => part.text ?? "")
       .join("");
 
+  // Pattern rules in scrubSecrets miss the configured key itself when a
+  // gateway echoes it back as plain text; redact it explicitly too.
+  const scrubText = (text: string, model: ModelConfig): string => {
+    let out = scrubSecrets(text);
+    const explicitKey = resolveApiKey(model);
+    if (explicitKey && out.includes(explicitKey)) {
+      out = out.split(explicitKey).join("[REDACTED_API_KEY]");
+    }
+    return out;
+  };
+
+  const scrubbedError = (err: unknown, model: ModelConfig): Error => {
+    const text = err instanceof Error ? err.message : String(err);
+    return new Error(
+      `LLM request failed (${model.provider}/${model.model}): ${scrubText(text, model)}`,
+    );
+  };
+
   const assertOk = (message: PiAssistantMessageLike, model: ModelConfig): void => {
     if (
       message.stopReason === "error" ||
@@ -177,8 +195,9 @@ export function createPiNativeLlmClient(
       message.errorMessage
     ) {
       throw new Error(
-        `LLM request failed (${model.provider}/${model.model}): ${scrubSecrets(
+        `LLM request failed (${model.provider}/${model.model}): ${scrubText(
           message.errorMessage ?? `stopReason=${message.stopReason ?? "?"}`,
+          model,
         )}`,
       );
     }
@@ -208,20 +227,31 @@ export function createPiNativeLlmClient(
       const requestOptions = buildOptions(model, signal);
 
       if (onToken && typeof registry.streamSimple === "function") {
-        const stream = registry.streamSimple!(piModel, context, requestOptions);
-        for await (const event of stream) {
-          if (event.type === "text_delta" && event.delta) {
-            onToken({ kind: "text", delta: event.delta });
-          } else if (event.type === "thinking_delta" && event.delta) {
-            onToken({ kind: "thinking", delta: event.delta });
+        let streamResult: PiAssistantMessageLike;
+        try {
+          const stream = registry.streamSimple!(piModel, context, requestOptions);
+          for await (const event of stream) {
+            if (event.type === "text_delta" && event.delta) {
+              onToken({ kind: "text", delta: event.delta });
+            } else if (event.type === "thinking_delta" && event.delta) {
+              onToken({ kind: "thinking", delta: event.delta });
+            }
           }
+          streamResult = await stream.result();
+        } catch (err) {
+          // Provider rejections can echo request credentials; scrub before surfacing.
+          throw scrubbedError(err, model);
         }
-        const result = await stream.result();
-        assertOk(result, model);
-        return textOf(result);
+        assertOk(streamResult, model);
+        return textOf(streamResult);
       }
 
-      const result = await registry.complete!(piModel, context, requestOptions);
+      let result: PiAssistantMessageLike;
+      try {
+        result = await registry.complete!(piModel, context, requestOptions);
+      } catch (err) {
+        throw scrubbedError(err, model);
+      }
       assertOk(result, model);
       return textOf(result);
     },

@@ -338,6 +338,128 @@ test("user messages carry a timestamp (pi-ai UserMessage shape)", async () => {
   assert.equal(typeof ctx.messages?.[0]?.timestamp, "number");
 });
 
+test("opaque explicit credentials echoed in provider errors are redacted", async () => {
+  const registry: PiNativeRegistryLike = {
+    find: () => ({}),
+    complete: async () => ({
+      stopReason: "error",
+      errorMessage: "HTTP 401: key 'sk-opaque-9f8e7d6c5b4a' rejected",
+      content: [],
+    }),
+  };
+
+  const client = createPiNativeLlmClient(registry, { sessionId: "s" });
+  assert.ok(client);
+  // Configured via apiKey — pattern rules in scrubSecrets do not catch it.
+  await assert.rejects(
+    () => client.complete({ ...model, apiKey: "sk-opaque-9f8e7d6c5b4a" }, prompt),
+    (err: Error) => {
+      assert.ok(!err.message.includes("sk-opaque-9f8e7d6c5b4a"), "key leaked");
+      assert.ok(err.message.includes("[REDACTED_API_KEY]"), "not redacted");
+      return true;
+    },
+  );
+  // Configured via apiKeyEnv — same redaction.
+  process.env.PI_RETRO_TEST_ENV_KEY = "sk-opaque-9f8e7d6c5b4a";
+  try {
+    await assert.rejects(
+      () => client.complete({ ...model, apiKeyEnv: "PI_RETRO_TEST_ENV_KEY" }, prompt),
+      (err: Error) => !err.message.includes("sk-opaque-9f8e7d6c5b4a"),
+    );
+  } finally {
+    delete process.env.PI_RETRO_TEST_ENV_KEY;
+  }
+});
+
+test("registry rejections are scrubbed on both complete and streaming paths", async () => {
+  // The configured opaque key is echoed by the gateway as plain text; the
+  // explicit redaction in scrubText must catch it on thrown rejections too.
+  const rejection = () => {
+    throw new Error("gateway rejected the request for key sk-live-abc123456789");
+  };
+  const registry: PiNativeRegistryLike = {
+    find: () => ({}),
+    complete: rejection,
+    streamSimple: function () {
+      return {
+        [Symbol.asyncIterator]: () => ({
+          next: async () => ({ done: true as const, value: undefined as never }),
+        }),
+        result: async () => rejection(),
+      };
+    },
+  };
+
+  const client = createPiNativeLlmClient(registry, { sessionId: "s" });
+  assert.ok(client);
+  const withKey = { ...model, apiKey: "sk-live-abc123456789" };
+
+  // Non-streaming rejection.
+  await assert.rejects(
+    () => client.complete(withKey, prompt),
+    (err: Error) => {
+      assert.ok(!err.message.includes("sk-live-abc123456789"), "key leaked (complete)");
+      assert.ok(err.message.includes("[REDACTED_API_KEY]"), "not redacted (complete)");
+      assert.ok(err.message.includes("LLM request failed"), "prefix lost");
+      return true;
+    },
+  );
+
+  // Streaming rejection (stream.result() rejects).
+  await assert.rejects(
+    () => client.complete(withKey, prompt, undefined, () => {}),
+    (err: Error) => {
+      assert.ok(!err.message.includes("sk-live-abc123456789"), "key leaked (stream)");
+      assert.ok(err.message.includes("[REDACTED_API_KEY]"), "not redacted (stream)");
+      return true;
+    },
+  );
+});
+
+test("manual endpoint without piProvider also uses the fallback transport", async () => {
+  const registry: PiNativeRegistryLike = {
+    find: () => undefined,
+    getAvailable: () => [],
+    complete: async () => {
+      throw new Error("registry.complete must not be used");
+    },
+  };
+  let fallbackCalls = 0;
+  const client = createPiNativeLlmClient(registry, {
+    sessionId: "s",
+    fallback: { complete: async () => { fallbackCalls++; return "fb"; } },
+  });
+  assert.ok(client);
+  const { piProvider: _omit, ...noPiProvider } = model;
+  const out = await client.complete(noPiProvider, prompt);
+
+  assert.equal(out, "fb");
+  assert.equal(fallbackCalls, 1);
+});
+
+test("legacy scan skips a same-id catalog entry with a mismatched baseUrl", async () => {
+  let fallbackCalls = 0;
+  const registry: PiNativeRegistryLike = {
+    find: () => {
+      throw new Error("must not resolve via the wrong-baseUrl entry");
+    },
+    getAvailable: () => [
+      { id: "deepseek-v4.1-flash", provider: "decoy-provider", baseUrl: "https://example.invalid/v1" },
+    ],
+    complete: async () => ({ stopReason: "stop", content: [] }),
+  };
+  const client = createPiNativeLlmClient(registry, {
+    sessionId: "s",
+    fallback: { complete: async () => { fallbackCalls++; return "fb"; } },
+  });
+  assert.ok(client);
+  const { piProvider: _omit, ...noPiProvider } = model;
+  const out = await client.complete(noPiProvider, prompt);
+
+  assert.equal(out, "fb");
+  assert.equal(fallbackCalls, 1);
+});
+
 test("aborted results reject instead of returning partial text", async () => {
   const registry: PiNativeRegistryLike = {
     find: () => ({}),
