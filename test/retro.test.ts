@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { loadState, saveState, validateConfig, type RetroConfig } from "../extension/config.ts";
 import { benchStatePathFor } from "../extension/bench.ts";
-import { getRecentCommits, runGit } from "../extension/git.ts";
+import { getRecentCommits, runGit, trackHarnessChanges } from "../extension/git.ts";
 import { buildDraftPrompt, buildJudgePrompt, buildReviewPrompt } from "../extension/prompts.ts";
 import piRetroExtension, {
   createPiAuthResolver,
@@ -2406,6 +2406,29 @@ test("schema parsers tolerate wrapper objects, single-element arrays, string evi
   );
   assert.equal(verdict.verdict, "adopt");
   assert.equal(verdict.oscillationRisk, "none");
+});
+
+test("trackHarnessChanges refuses externally staged target and preserves later staged blob on rollback", () => {
+  const fx = setupFixture();
+  try {
+    const target = path.join(fx.harnessRepo, "AGENTS.md");
+    const changes = trackHarnessChanges(fx.harnessRepo, runGit(fx.harnessRepo, ["rev-parse", "HEAD"]).trim());
+    changes.write("AGENTS.md", () => fs.writeFileSync(target, "# Retro change\\n"));
+    fs.writeFileSync(target, "# External staged change\\n");
+    runGit(fx.harnessRepo, ["add", "--", "AGENTS.md"]);
+    fs.writeFileSync(target, "# Retro change\\n");
+    assert.throws(() => changes.stage(["AGENTS.md"]), /index changed/);
+    assert.equal(runGit(fx.harnessRepo, ["show", ":AGENTS.md"]), "# External staged change\\n");
+
+    runGit(fx.harnessRepo, ["reset", "--", "AGENTS.md"]);
+    changes.stage(["AGENTS.md"]);
+    fs.writeFileSync(target, "# Another writer staged\\n");
+    runGit(fx.harnessRepo, ["add", "--", "AGENTS.md"]);
+    changes.rollback();
+    assert.equal(runGit(fx.harnessRepo, ["show", ":AGENTS.md"]), "# Another writer staged\\n");
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
 });
 
 test("runRetro recovers on 2nd fresh retry when initial reply and 1st repair both fail JSON", async () => {
