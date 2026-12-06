@@ -78,6 +78,8 @@ import {
 } from "./sessions.ts";
 import { truncateText } from "./utils.ts";
 import { appendRunLog, createRunLog, sha256 } from "./run-log.ts";
+// @ts-ignore - plain JS module has no declaration file
+import { createEmbedder, cosine } from "../scripts/embed-index.mjs";
 
 export {
   checkpointPathFor,
@@ -831,6 +833,40 @@ async function runRetroImpl(
     }
 
     let safeProposal: Proposal = { ...proposal, path: normalizedPath };
+
+    // Exact content duplicates are unconditional; semantic matches either dedup
+    // at the high threshold or consolidate by targeting the existing file.
+    if (safeProposal.content !== null) {
+      const contentHash = sha256(safeProposal.content.trim());
+      const exact = draftTree.find((file) => sha256(file.content.trim()) === contentHash);
+      if (exact) {
+        const reason = `Exact content hash already exists in ${exact.path}.`;
+        skipped.push({ id: safeProposal.id, path: safeProposal.path, title: safeProposal.title, reason });
+        emitDecision(issueIndex, "skipped", safeProposal, reason);
+        persistProgress(issueIndex + 1);
+        continue;
+      }
+      if (config.embeddingModelDir) {
+        const embedder = await createEmbedder({ modelDir: config.embeddingModelDir });
+        if (embedder.available) {
+          const proposalVector = await embedder.embed(safeProposal.content);
+          let match: { path: string; score: number } | undefined;
+          if (proposalVector) for (const file of draftTree) {
+            const vector = await embedder.embed(file.content);
+            const score = cosine(proposalVector, vector);
+            if (score !== null && (!match || score > match.score)) match = { path: file.path, score };
+          }
+          if (match && match.score >= config.dedupHigh) {
+            const reason = `Embedding duplicate (${match.score.toFixed(3)}) of ${match.path}.`;
+            skipped.push({ id: safeProposal.id, path: safeProposal.path, title: safeProposal.title, reason });
+            emitDecision(issueIndex, "skipped", safeProposal, reason);
+            persistProgress(issueIndex + 1);
+            continue;
+          }
+          if (match && match.score >= config.consolidateLow) safeProposal = { ...safeProposal, path: match.path };
+        }
+      }
+    }
 
     // Reuse the tree and history loaded for drafting this issue (disk hasn't changed since draft).
     const currentTree = draftTree;

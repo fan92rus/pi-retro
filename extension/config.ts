@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { isRecord, writeFileAtomic } from "./utils.ts";
 
 export type LlmProvider = "openai-compatible" | "anthropic";
@@ -43,6 +44,9 @@ export interface RetroConfig {
   maxHistoryChars: number;
   maxAgentsMdTokens: number;
   maxHistoryCheckSessions: number;
+  embeddingModelDir: string;
+  dedupHigh: number;
+  consolidateLow: number;
   benchmark: BenchmarkConfig;
 }
 
@@ -158,6 +162,15 @@ function validateModelConfig(raw: unknown, label: string): ModelConfig {
   }
 
   return config;
+}
+
+function loadCalibrationThreshold(key: "dedupHigh" | "consolidateLow", fallback: number): number {
+  const fixture = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../test/fixtures/retro-calibration.json");
+  const parsed: unknown = JSON.parse(fs.readFileSync(fixture, "utf8"));
+  if (!isRecord(parsed) || typeof parsed[key] !== "number") {
+    throw new Error(`Invalid retro calibration fixture: missing ${key} in ${fixture}.`);
+  }
+  return parsed[key] as number;
 }
 
 export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
@@ -343,6 +356,9 @@ export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
     maxHistoryChars,
     maxAgentsMdTokens,
     maxHistoryCheckSessions,
+    embeddingModelDir: typeof raw.embeddingModelDir === "string" ? path.resolve(expandHome(raw.embeddingModelDir)) : "",
+    dedupHigh: loadCalibrationThreshold("dedupHigh", 0.61),
+    consolidateLow: loadCalibrationThreshold("consolidateLow", 0.474),
     benchmark,
   };
 }

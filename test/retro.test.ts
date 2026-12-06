@@ -91,6 +91,8 @@ function setupFixture(): {
 
   fs.writeFileSync(configPath, JSON.stringify(rawConfig, null, 2), "utf8");
   const config = validateConfig(rawConfig);
+  assert.equal(config.dedupHigh, 0.61);
+  assert.equal(config.consolidateLow, 0.474);
 
   return { rootDir, harnessRepo, sessionsDir, stateFile, configPath, config };
 }
@@ -170,6 +172,32 @@ function reviewStageLlm(
 }
 
 const adoptVerdict = JSON.stringify({ verdict: "adopt", reason: "ok", oscillationRisk: "none" });
+
+test("exact content hash deduplicates before reviewer and judge", async () => {
+  const fx = setupFixture();
+  try {
+    const proposal: TestProposal = {
+      id: "exact-copy", action: "update", path: "AGENTS.md", title: "Exact copy",
+      rationale: "Repeat existing content", evidence: ["session sess-abc: x"], historyCheck: "none",
+      content: "# Harness\n\nBe concise.\n",
+    };
+    let reviewCalls = 0;
+    const inner = reviewStageLlm(proposal, JSON.stringify({ verdict: "pass", reason: "ok" }), adoptVerdict);
+    const llm: LlmClient = {
+      async complete(model, prompt, signal) {
+        if (prompt.system.includes("Proposal Reviewer")) reviewCalls++;
+        return inner.complete(model, prompt, signal);
+      },
+    };
+    const result = await runRetro(fx.config, { dryRun: true, llm });
+    assert.equal(result.skipped.length, 1);
+    assert.match(result.skipped[0]!.reason, /Exact content hash already exists/);
+    assert.equal(reviewCalls, 0, "exact duplicate reached reviewer");
+    assert.equal(result.adopted.length, 0);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
 
 test("reviewer reject blocks the proposal before the judge", async () => {
   const fx = setupFixture();
