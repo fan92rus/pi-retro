@@ -1,0 +1,109 @@
+{
+  "name": "review-fix-loop",
+  "description": "Adversarial review -> fix -> fresh re-review, bounded rounds.",
+  "strictInterpolation": true,
+  "budget": { "maxUSD": 80.00 },
+  "args": {
+    "base": { "default": "main" },
+    "branch": { "default": "HEAD" },
+    "scope": { "default": "the current branch diff vs main" },
+    "round": { "default": "1" }
+  },
+  "phases": [
+    {
+      "id": "gates",
+      "type": "script",
+      "run": ["node", "D:/Documents/Repositories/pi-retro/review-gate.mjs"],
+      "timeout": 300000
+    },
+    {
+      "id": "review1",
+      "type": "agent",
+      "agent": "reviewer",
+      "output": "json",
+      "expect": {
+        "type": "object",
+        "properties": {
+          "verdict": { "enum": ["pass", "block"] },
+          "reasons": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["verdict", "reasons"]
+      },
+      "retry": { "max": 1 },
+      "timeout": 900000,
+      "task": "Independent ADVERSARIAL review. Verify git rev-parse HEAD, inspect git diff main...HEAD yourself, run gates, and try to REFUTE the change with probes/mutations. Gate output: {steps.gates.output}. Respond ONLY strict JSON: {\"verdict\":\"pass\"|\"block\",\"reasons\":[\"if pass: ГОДЕН summary\",\"if block: file:line + exact fix + regression per blocker\"]}. Any correctness hole is BLOCK. Do NOT edit files.",
+      "dependsOn": ["gates"]
+    },
+    {
+      "id": "fix",
+      "type": "agent",
+      "agent": "worker",
+      "model": "openai-codex/gpt-6.2-sol",
+      "output": "json",
+      "expect": { "type": "object", "required": ["fixed", "head", "summary"] },
+      "timeout": 1800000,
+      "idempotent": false,
+      "task": "FIX WORKER. Reviewer blockers (AUTHORITATIVE — fix EVERY one, do not substitute older rounds): {steps.review1.json.reasons}. For each: read file fully, byte-exact unique edit anchors, add/update a regression and mutation-check it (break fix -> test fails -> restore). Run npm run typecheck and node --test test/*.test.ts (2 known Windows failures). git add exact files && git commit -m 'fix(...): ...' on SAME branch; clean tree; report JSON {\"fixed\":true,\"head\":\"<full sha>\",\"summary\":\"...\"}.",
+      "dependsOn": ["review1"]
+    },
+    {
+      "id": "review2",
+      "type": "agent",
+      "agent": "reviewer",
+      "output": "json",
+      "expect": {
+        "type": "object",
+        "properties": {
+          "verdict": { "enum": ["pass", "block"] },
+          "reasons": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["verdict", "reasons"]
+      },
+      "retry": { "max": 1 },
+      "timeout": 900000,
+      "task": "FRESH re-review. Verify HEAD equals {steps.fix.json.head}, inspect git diff main...HEAD, run gates. Earlier blockers: {steps.review1.json.reasons}. Try to REFUTE each fix with mutations; find regressions. Respond ONLY strict JSON {\"verdict\":\"pass\"|\"block\",\"reasons\":[...]}. Block only real correctness holes. Do NOT edit files.",
+      "dependsOn": ["fix"]
+    },
+    {
+      "id": "fix2",
+      "type": "agent",
+      "agent": "worker",
+      "model": "openai-codex/gpt-6.2-sol",
+      "output": "json",
+      "expect": { "type": "object", "required": ["fixed", "head", "summary"] },
+      "timeout": 1800000,
+      "idempotent": false,
+      "task": "FIX WORKER, round 2. Reviewer blockers (AUTHORITATIVE — fix EVERY one): {steps.review2.json.reasons}. For each: read file fully, byte-exact unique edit anchors, add/update a regression and mutation-check it. Run npm run typecheck and node --test test/*.test.ts (2 known Windows failures). git add exact files && git commit on SAME branch; clean tree; report JSON {\"fixed\":true,\"head\":\"<full sha>\",\"summary\":\"...\"}.",
+      "dependsOn": ["review2"]
+    },
+    {
+      "id": "review3",
+      "type": "agent",
+      "agent": "reviewer",
+      "output": "json",
+      "expect": {
+        "type": "object",
+        "properties": {
+          "verdict": { "enum": ["pass", "block"] },
+          "reasons": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["verdict", "reasons"]
+      },
+      "retry": { "max": 1 },
+      "timeout": 900000,
+      "task": "FRESH final review. Verify HEAD equals {steps.fix2.json.head}, inspect git diff main...HEAD, run gates. Earlier blockers: {steps.review2.json.reasons}. Try to REFUTE each fix. Respond ONLY strict JSON {\"verdict\":\"pass\"|\"block\",\"reasons\":[...]}. Do NOT edit files.",
+      "dependsOn": ["fix2"]
+    },
+    {
+      "id": "result",
+      "type": "reduce",
+      "from": ["review1", "fix", "review2", "fix2", "review3"],
+      "join": "any",
+      "agent": "worker",
+      "model": "openai-codex/gpt-6.2-sol",
+      "task": "Summarize: verdicts {steps.review1.json.verdict} / {steps.review2.json.verdict} / {steps.review3.json.verdict}; fixes {steps.fix.json} / {steps.fix2.json}. Final verdict, HEAD, fixed blockers, remaining risks. Do not edit files.",
+      "dependsOn": ["review1", "fix", "review2", "fix2", "review3"],
+      "final": true
+    }
+  ]
+}
