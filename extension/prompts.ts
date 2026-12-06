@@ -1,6 +1,12 @@
 import type { ProposalAction } from "./git.ts";
 import { extractJson } from "./json-extract.ts";
 
+export function promptDefinition(): string {
+  return [buildIssuePrompt, buildDraftPrompt, buildReviewPrompt, buildJudgePrompt]
+    .map((prompt) => prompt.toString())
+    .join("\n");
+}
+
 export interface Proposal {
   id: string;
   action: ProposalAction;
@@ -476,6 +482,7 @@ export function buildDraftPrompt(params: {
 
 export function buildJudgePrompt(params: {
   proposal: Proposal;
+  promptHash?: string;
   tokenRoiBrief: string;
   harnessTreeText: string;
   gitHistory: string;
@@ -502,6 +509,7 @@ export function buildJudgePrompt(params: {
   ].join("\n");
 
   const user = [
+    ...(params.promptHash ? [`PROMPT VERSION HASH: ${params.promptHash}`, ""] : []),
     "=== PROPOSAL TO EVALUATE ===",
     JSON.stringify(params.proposal, null, 2),
     "",

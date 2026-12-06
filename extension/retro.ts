@@ -52,6 +52,7 @@ import {
   buildDraftPrompt,
   buildIssuePrompt,
   buildJudgePrompt,
+  promptDefinition,
   buildReviewPrompt,
   parseIssues,
   parseJudgeVerdict,
@@ -501,7 +502,6 @@ async function runRetroImpl(
       return response;
     };
     const start = Date.now();
-    runLog.promptHash = sha256(runLog.promptHash + prompt.system + prompt.user);
     const raw = await dispatch(prompt, meta.label);
     callDurations.push(Date.now() - start);
     try {
@@ -1035,6 +1035,7 @@ async function runRetroImpl(
     try {
       const judgePrompt = buildJudgePrompt({
         proposal: safeProposal,
+        promptHash: runLog.promptHash,
         tokenRoiBrief,
         harnessTreeText: formatHarnessTree(currentTree),
         gitHistory: currentHistory.gitHistory,
@@ -1353,6 +1354,8 @@ async function runRetroImpl(
 
 export async function runRetro(config: RetroConfig, options: RetroRunOptions = {}): Promise<RetroRunResult> {
   const log = createRunLog(config, options.dryRun ? "dry-run" : "normal", sha256(formatHarnessTree(readHarnessTree(config.harnessRepo))));
+  // Freeze the prompt definition before any LLM call; every judge in this run sees this version.
+  log.promptHash = sha256(promptDefinition());
   log.models = [config.proposer.model, config.judge.model];
   const internalOptions = { ...options, runLog: log };
   try {
