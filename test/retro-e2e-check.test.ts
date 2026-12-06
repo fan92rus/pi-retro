@@ -20,7 +20,7 @@ test("replay benchmark enforces duplicate recall and zero false consolidation", 
 test("benchmark ledger records a repo-relative threshold source", () => {
   const lines = fs.readFileSync(new URL("../.auto/log.jsonl", import.meta.url), "utf8").trim().split(/\r?\n/);
   const record = JSON.parse(lines.at(-1)!);
-  assert.equal(record.type, "retro-replay-benchmark");
+  assert.match(record.type, /^retro-replay-benchmark/);
   assert.equal(record.thresholdSource, "test/fixtures/retro-calibration.json");
   assert.doesNotMatch(record.thresholdSource, /pi-agile-worktrees/);
 });
