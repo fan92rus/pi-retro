@@ -77,6 +77,7 @@ import {
   formatSessionDigests,
 } from "./sessions.ts";
 import { truncateText } from "./utils.ts";
+import { appendRunLog, createRunLog, sha256 } from "./run-log.ts";
 
 export {
   checkpointPathFor,
@@ -150,6 +151,7 @@ export interface RetroRunOptions {
   /** Live token stream (thinking + output) for each LLM call during the run. */
   onStream?: (event: RetroStreamEvent) => void;
   signal?: AbortSignal;
+  runLog?: ReturnType<typeof createRunLog>;
 }
 
 /**
@@ -306,11 +308,13 @@ export function formatRetroSummary(result: Omit<RetroRunResult, "summary">): str
   return lines.join("\n");
 }
 
-export async function runRetro(
+async function runRetroImpl(
   config: RetroConfig,
-  options: RetroRunOptions = {},
+  options: RetroRunOptions,
 ): Promise<RetroRunResult> {
   const dryRun = Boolean(options.dryRun);
+  const runLog = options.runLog!;
+  runLog.models = [config.proposer.model, config.judge.model];
   const rawLlm = options.llm ?? createFetchLlmClient(fetch, options.authResolver);
   // ponytail: chars/4 estimate for proposer/judge calls (providers report usage differently); benchmark runs add real usage.
   const usage = { tokens: 0 };
@@ -495,17 +499,21 @@ export async function runRetro(
       return response;
     };
     const start = Date.now();
+    runLog.promptHash = sha256(runLog.promptHash + prompt.system + prompt.user);
     const raw = await dispatch(prompt, meta.label);
     callDurations.push(Date.now() - start);
     try {
+      const value = parse(raw);
+      runLog.phases.push({ phase: meta.phase, ms: Date.now() - start, retries: 0, outcome: "success" });
       return {
-        value: parse(raw),
+        value,
         raw,
         thinking: thinking || undefined,
         durationMs: Date.now() - start,
         retries: 0,
       };
     } catch (firstErr) {
+      runLog.phases.push({ phase: meta.phase, ms: Date.now() - start, retries: 0, outcome: "parse-error" });
       throwIfAborted();
       emit({ ...base, label: meta.retryLabel });
       const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
@@ -1300,5 +1308,23 @@ export async function runRetro(
     rejected,
     skipped,
   };
+  runLog.verdicts = rejected;
+  runLog.skipReasons = skipped.map((item) => item.reason);
+  runLog.costEstimate.tokens = usage.tokens;
+  runLog.gateOutput = adopted.map((item) => item.title);
   return { ...base, summary: formatRetroSummary(base) };
+}
+
+export async function runRetro(config: RetroConfig, options: RetroRunOptions = {}): Promise<RetroRunResult> {
+  const log = createRunLog(config, options.dryRun ? "dry-run" : "normal", sha256(formatHarnessTree(readHarnessTree(config.harnessRepo))));
+  log.models = [config.proposer.model, config.judge.model];
+  const internalOptions = { ...options, runLog: log };
+  try {
+    return await runRetroImpl(config, internalOptions);
+  } catch (error) {
+    log.gateOutput.push(error instanceof Error ? error.message : String(error));
+    throw error;
+  } finally {
+    appendRunLog(config.stateFile, log);
+  }
 }
