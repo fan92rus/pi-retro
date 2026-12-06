@@ -43,7 +43,7 @@ test("benchmark ledger correction keeps a repo-relative threshold source", () =>
   const records = lines.map((line) => JSON.parse(line));
   const original = records.find((record) => record.type === "retro-replay-benchmark" && record.runId === "56cca2df-9d1f-4bcf-b7d6-b42ab99f6c6c");
   assert.ok(original);
-  assert.match(original.thresholdSource, /pi-agile-worktrees/);
+  assert.equal(original.thresholdSource, "D:\\Temp\\pi-agile-worktrees-c9753c489a91\\retro-22s.7.2\\test\\fixtures\\retro-calibration.json");
 
   const correction = records.find((record) => record.type === "retro-replay-benchmark-correction" && record.correctsRunId === original.runId);
   assert.ok(correction);
