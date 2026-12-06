@@ -8,4 +8,7 @@ harness/
 *.db
 .beads-credential-key
 
-.pi/
+# Taskflow campaign artifacts are generated per run; saved flows stay versioned.
+.pi/taskflows/cache/
+.pi/taskflows/results/
+.pi/taskflows/runs/
