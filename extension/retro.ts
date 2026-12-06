@@ -1,4 +1,7 @@
 import { loadState, saveState, type RetroConfig } from "./config.ts";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   assertCleanWorkingTree,
   commitProposal,
@@ -138,11 +141,50 @@ export interface RetroStreamEvent {
 }
 
 const MAX_LEDGER_RUNS = 100;
+
+export interface StagedSelfProposal {
+  id: string;
+  action: Proposal["action"];
+  path: string;
+  title: string;
+  rationale: string;
+  content: string;
+  promptHash: string;
+  sourceHash: string;
+  createdAt: string;
+  harnessRepo: string;
+}
+
+const stagedProposalDir = () => process.env.RETRO_STAGED_DIR ?? path.join(os.homedir(), ".pi", "agent", "pi-retro-staged");
+const proposalSourceHash = (proposal: Proposal) => sha256(JSON.stringify({ id: proposal.id, action: proposal.action, path: proposal.path, title: proposal.title, content: proposal.content }));
+const isRiskySelfPath = (file: string) => /^(AGENTS\.md|skills\/|tools\/|.*(?:plugin|config).*)/i.test(file);
+
+export function stageSelfProposals(proposals: Array<{ proposal: Proposal; promptHash: string; harnessRepo: string }>): string[] {
+  const dir = stagedProposalDir();
+  fs.mkdirSync(dir, { recursive: true });
+  return proposals.filter(({ proposal }) => isRiskySelfPath(proposal.path) && proposal.content !== null && /^[\w.-]{1,128}$/.test(proposal.id) && proposal.id !== "." && proposal.id !== "..").map(({ proposal, promptHash, harnessRepo }) => {
+    const record: StagedSelfProposal = { id: proposal.id, action: proposal.action, path: proposal.path, title: proposal.title, rationale: proposal.rationale, content: proposal.content!, promptHash, sourceHash: proposalSourceHash(proposal), createdAt: new Date().toISOString(), harnessRepo };
+    fs.writeFileSync(path.join(dir, `${proposal.id}.json`), JSON.stringify(record, null, 2), "utf8");
+    return proposal.id;
+  });
+}
+
+export function applyStagedProposal(id: string): { applied: boolean; path: string } {
+  if (!/^[\w.-]+$/.test(id)) throw new Error("Invalid staged proposal id.");
+  const file = path.join(stagedProposalDir(), `${id}.json`);
+  const record = JSON.parse(fs.readFileSync(file, "utf8")) as StagedSelfProposal;
+  const proposal: Proposal = { id: record.id, action: record.action, path: record.path, title: record.title, rationale: record.rationale, evidence: [], historyCheck: "", content: record.content };
+  if (record.id !== id || proposalSourceHash(proposal) !== record.sourceHash) throw new Error("Staged proposal source hash mismatch.");
+  applyHarnessEdit(record.harnessRepo, { path: record.path, content: record.content });
+  return { applied: true, path: record.path };
+}
 /** Three LLM calls per issue: draft → review → judge. */
 const CALLS_PER_ISSUE = 3;
 
 export interface RetroRunOptions {
   dryRun?: boolean;
+  /** Self-adoption runs are always non-mutating; proposals require explicit apply. */
+  selfMode?: boolean;
   llm?: LlmClient;
   /** Optional custom harness runner for the end-of-run benchmark (defaults to real headless `pi` CLI). */
   benchmarkRunner?: HarnessRunner;
@@ -315,7 +357,7 @@ async function runRetroImpl(
   config: RetroConfig,
   options: RetroRunOptions,
 ): Promise<RetroRunResult> {
-  const dryRun = Boolean(options.dryRun);
+  const dryRun = Boolean(options.dryRun || options.selfMode);
   const runLog = options.runLog!;
   runLog.models = [config.proposer.model, config.judge.model];
   const rawLlm = options.llm ?? createFetchLlmClient(fetch, options.authResolver);
@@ -1229,6 +1271,9 @@ async function runRetroImpl(
       beginFinalization();
       for (const { proposal: stagedProp, verdict: stagedVerdict } of stagedAdopted) {
         if (dryRun) {
+          if (options.selfMode) {
+            stageSelfProposals([{ proposal: stagedProp, promptHash: runLog.promptHash, harnessRepo: config.harnessRepo }]);
+          }
           adopted.push({
             id: stagedProp.id,
             action: stagedProp.action,
@@ -1353,7 +1398,7 @@ async function runRetroImpl(
 }
 
 export async function runRetro(config: RetroConfig, options: RetroRunOptions = {}): Promise<RetroRunResult> {
-  const log = createRunLog(config, options.dryRun ? "dry-run" : "normal", sha256(formatHarnessTree(readHarnessTree(config.harnessRepo))));
+  const log = createRunLog(config, options.dryRun || options.selfMode ? "dry-run" : "normal", sha256(formatHarnessTree(readHarnessTree(config.harnessRepo))));
   // Freeze the prompt definition before any LLM call; every judge in this run sees this version.
   log.promptHash = sha256(promptDefinition());
   log.models = [config.proposer.model, config.judge.model];
