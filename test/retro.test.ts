@@ -316,6 +316,8 @@ test("parseReviewVerdict accepts pass/reject and validates revise payloads", () 
     parseReviewVerdict(JSON.stringify({ verdict: "approve", reason: "x" })),
   );
   assert.throws(() => parseReviewVerdict(JSON.stringify({ verdict: "pass" })), "missing reason");
+  assert.throws(() => parseReviewVerdict('{"verdict":"pass","reason":"first","verdict":"reject"}'), /Duplicate review output key/);
+  assert.throws(() => parseReviewVerdict('{"verdict":"pass","reason":"first","\\u0076erdict":"reject"}'), /Duplicate review output key/);
 });
 
 test("review declines changed IDs, omitted or blank evidence, and conflicting verdicts before judging", async (t) => {
