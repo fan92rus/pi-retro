@@ -100,6 +100,14 @@ export function trackHarnessChanges(harnessRepo: string, expectedHead: string) {
   const headMatches = () => runGit(harnessRepo, ["rev-parse", "HEAD"]).trim() === expectedHead;
   const indexEntry = (relativePath: string) =>
     runGit(harnessRepo, ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", relativePath]);
+  const headIndexEntry = (relativePath: string) => {
+    const treeEntry = runGit(harnessRepo, ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", relativePath]);
+    if (!treeEntry) return "";
+    const [metadata, name] = treeEntry.replace(/\0$/, "").split("\t");
+    if (name !== relativePath || !metadata) return "";
+    const [mode, , objectId] = metadata.split(" ");
+    return `${mode} ${objectId} 0\t${relativePath}\0`;
+  };
 
   const fileAt = (relativePath: string) => {
     const { absolutePath } = resolveHarnessPath(root, relativePath);
@@ -135,7 +143,11 @@ export function trackHarnessChanges(harnessRepo: string, expectedHead: string) {
         if (!expected || !sameFile(fileAt(relativePath).snapshot, expected.after)) {
           throw new Error(`Harness file changed before staging: ${relativePath}`);
         }
-        return [relativePath, indexEntry(relativePath)] as const;
+        const entry = indexEntry(relativePath);
+        if (entry !== (staged.get(relativePath) ?? headIndexEntry(relativePath))) {
+          throw new Error(`Harness index changed before staging: ${relativePath}`);
+        }
+        return [relativePath, entry] as const;
       }));
       runGit(harnessRepo, ["--literal-pathspecs", "add", "-A", "--", ...paths]);
       for (const [relativePath, entry] of before) {
