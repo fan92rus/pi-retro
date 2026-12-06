@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { cosine, createEmbedder, sha256 } from "./embed-index.mjs";
 
+const THRESHOLD_SOURCE = "test/fixtures/retro-calibration.json";
+
 export function evaluate(scores, thresholds) {
   const duplicate = scores.filter((score) => score.kind === "duplicate");
   const distinct = scores.filter((score) => score.kind === "nonDuplicate");
@@ -16,7 +18,7 @@ export function evaluate(scores, thresholds) {
 export async function runReplayCheck({ root = process.cwd() } = {}) {
   const fixturePath = path.join(root, "test/fixtures/retro-replay-pairs.json");
   const goldenPath = path.join(root, "test/fixtures/winzling-golden.json");
-  const thresholdPath = path.join(root, "test/fixtures/retro-calibration.json");
+  const thresholdPath = path.join(root, THRESHOLD_SOURCE);
   const fixture = JSON.parse(await readFile(fixturePath, "utf8"));
   const golden = JSON.parse(await readFile(goldenPath, "utf8"));
   const thresholds = JSON.parse(await readFile(thresholdPath, "utf8"));
@@ -35,7 +37,7 @@ export async function runReplayCheck({ root = process.cwd() } = {}) {
   const result = evaluate(scores, thresholds);
   const runId = randomUUID();
   const promptHash = sha256(JSON.stringify(fixture));
-  const record = { type: "retro-replay-benchmark", runId, promptHash, thresholdSource: thresholdPath, thresholds, scores, result, modelDir };
+  const record = { type: "retro-replay-benchmark", runId, promptHash, thresholdSource: THRESHOLD_SOURCE, thresholds, scores, result, modelDir };
   await mkdir(path.join(root, ".auto"), { recursive: true });
   await appendFile(path.join(root, ".auto/log.jsonl"), `${JSON.stringify(record)}\n`, "utf8");
   if (!result.pass) throw new Error(`Replay benchmark failed: ${JSON.stringify({ result, scores, runId })}`);
