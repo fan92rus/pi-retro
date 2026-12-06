@@ -1402,6 +1402,20 @@ test("abort during issue spotting leaves no checkpoint and no state", async () =
   }
 });
 
+test("self mode is non-mutating even when dryRun is omitted", async () => {
+  const fx = setupFixture();
+  try {
+    const head = runGit(fx.harnessRepo, ["rev-parse", "HEAD"]).trim();
+    const llm: LlmClient = { async complete() { return "[]"; } };
+    const result = await runRetro(fx.config, { selfMode: true, llm });
+    assert.equal(result.dryRun, true);
+    assert.equal(runGit(fx.harnessRepo, ["rev-parse", "HEAD"]).trim(), head);
+    assert.equal(loadState(fx.stateFile).lastRunIso, null);
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
 test("dry-run never writes checkpoints", async () => {
   const fx = setupFixture();
   try {
