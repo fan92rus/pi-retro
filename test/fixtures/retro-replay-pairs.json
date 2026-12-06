@@ -1,0 +1,13 @@
+{
+  "description": "Known duplicate pairs for replay-gate evaluation; each pair expresses the same operational lesson with different wording.",
+  "duplicatePairs": [
+    ["Run focused tests before the full suite to avoid timeouts.", "Start with targeted tests, then expand to the complete suite."],
+    ["Never commit generated credentials or secrets.", "Keep tokens and passwords out of version control."],
+    ["Validate input before writing files.", "Check user-provided data before persisting it."],
+    ["Use bounded retries for transient network failures.", "Retry temporary connection errors only a limited number of times."]
+  ],
+  "nonDuplicatePairs": [
+    ["Run tests before merging changes.", "Rotate the production database password."],
+    ["Limit retries to prevent overload.", "Document the public API parameters."]
+  ]
+}
