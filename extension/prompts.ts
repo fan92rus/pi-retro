@@ -27,11 +27,18 @@ export interface ReviewVerdict {
 }
 
 /** A generalizable problem found in the sessions (phase 1) — not a solution yet. */
+export type RetroIssueKind = "harness_patch" | "code_issue" | "tool_plugin_idea";
+
 export interface RetroIssue {
   id: string;
+  kind: RetroIssueKind;
   title: string;
   description: string;
   evidence: string[];
+  evidenceRefs?: string[];
+  targetPath?: string;
+  acceptance?: string;
+  testCommand?: string;
 }
 
 const VALID_ACTIONS = new Set<ProposalAction>(["add", "update", "expand", "shrink"]);
@@ -126,6 +133,10 @@ function issueFromObject(item: unknown): RetroIssue {
     throw new Error("Each issue must be a JSON object.");
   }
   const obj = item as Record<string, unknown>;
+  const issueKind = obj.kind === undefined ? "harness_patch" : obj.kind;
+  if (typeof issueKind !== "string" || !["harness_patch", "code_issue", "tool_plugin_idea"].includes(issueKind)) {
+    throw new Error("Unknown issue kind.");
+  }
   if (typeof obj.id !== "string" || obj.id.trim().length === 0) {
     throw new Error("Issue missing non-empty string field 'id'.");
   }
@@ -136,8 +147,22 @@ function issueFromObject(item: unknown): RetroIssue {
     throw new Error(`Issue '${obj.id}' missing non-empty string field 'description'.`);
   }
   const evidence = coerceEvidence(obj.evidence, `Issue '${obj.id}'`);
+  const kind = issueKind as RetroIssueKind;
+  const requiredText = (key: string): string => {
+    const value = obj[key];
+    if (typeof value !== "string" || !value.trim()) throw new Error(`Issue '${obj.id}' requires non-empty '${key}'.`);
+    return value.trim();
+  };
+  if (kind === "code_issue") {
+    requiredText("targetPath"); requiredText("acceptance"); requiredText("testCommand");
+    if (!Array.isArray(obj.evidenceRefs) || !obj.evidenceRefs.some((ref) => typeof ref === "string" && ref.trim())) {
+      throw new Error(`Issue '${obj.id}' requires non-empty 'evidenceRefs'.`);
+    }
+  }
   return {
     id: obj.id.trim(),
+    kind,
+    ...(kind === "code_issue" ? { evidenceRefs: coerceEvidence(obj.evidenceRefs, `Issue '${obj.id}' evidenceRefs`), targetPath: requiredText("targetPath"), acceptance: requiredText("acceptance"), testCommand: requiredText("testCommand") } : {}),
     title: obj.title.trim(),
     description: obj.description.trim(),
     evidence,
@@ -166,6 +191,10 @@ export function parseIssues(rawText: string, maxIssues: number): RetroIssue[] {
   const valid: RetroIssue[] = [];
   let firstError: unknown;
   for (const item of items) {
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      const kind = (item as Record<string, unknown>).kind;
+      if (typeof kind === "string" && !["harness_patch", "code_issue", "tool_plugin_idea"].includes(kind)) continue;
+    }
     try {
       valid.push(issueFromObject(item));
     } catch (err) {
@@ -378,11 +407,13 @@ export function buildIssuePrompt(params: {
     "3. Every issue MUST cite concrete session evidence (session ID + quote/pattern).",
     "4. ANTI-OSCILLATION: Inspect the COMPLETE git history and DECISIONS.md. Do not re-report an issue whose fix was already adopted, nor a previously rejected idea, unless new evidence shows it still recurs.",
     "5. ALREADY COVERED = NO ISSUE: Before reporting an issue, check the CURRENT HARNESS TREE and the content of existing AGENTS.md/skills it names. If an existing rule already states the same point — even in different words — the issue is already covered; do NOT report it. Paraphrase-duplication counts as duplication.",
-    "6. Describe the problem only — do NOT prescribe a file, action, or solution (that is the proposal phase).",
-    "7. Return ONLY a strict JSON array of issues (no markdown commentary outside JSON):",
+    "6. Classify every issue with kind: harness_patch, code_issue, or tool_plugin_idea. For code_issue include evidenceRefs, targetPath, acceptance, and testCommand; all must be nonempty strings (evidenceRefs is an array).",
+    "7. Describe the problem only — do NOT prescribe a file, action, or solution (that is the proposal phase).",
+    "8. Return ONLY a strict JSON array of typed issues (no markdown commentary outside JSON):",
     "[",
     "  {",
     '    "id": "short-kebab-id",',
+    '    "kind": "harness_patch | code_issue | tool_plugin_idea",',
     '    "title": "Concise problem statement",',
     '    "description": "What goes wrong, why it is general, and its impact",',
     '    "evidence": ["session <id>: <concrete friction observation>"]',

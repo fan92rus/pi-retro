@@ -932,7 +932,7 @@ const checkpointProposalList: TestProposal[] = [
   },
 ];
 const checkpointIssues = checkpointProposalList.map((p) => ({
-  id: p.id, title: p.title, description: p.rationale, evidence: p.evidence,
+  id: p.id, kind: "harness_patch" as const, title: p.title, description: p.rationale, evidence: p.evidence,
 }));
 
 test("runRetro saves checkpoint on abort and resumes to completion", async () => {
@@ -2463,6 +2463,12 @@ test("schema parsers tolerate wrapper objects, single-element arrays, string evi
   );
   assert.equal(verdict.verdict, "adopt");
   assert.equal(verdict.oscillationRisk, "none");
+});
+
+test("typed code issues require a test command and unknown kinds are skipped", () => {
+  const valid = { kind: "code_issue", id: "c1", title: "Bug", description: "Fix it", evidence: ["session s1"], evidenceRefs: ["session s1"], targetPath: "src/a.ts", acceptance: "works", testCommand: "npm test" };
+  assert.equal(parseIssues(JSON.stringify([{ ...valid, kind: "unknown" }, valid]), 0).length, 1);
+  assert.throws(() => parseIssues(JSON.stringify([{ ...valid, testCommand: "" }]), 0), /testCommand/);
 });
 
 test("trackHarnessChanges refuses externally staged target and preserves later staged blob on rollback", () => {
