@@ -1,0 +1,86 @@
+[
+  {
+    "id": "repetitive-tool-loops",
+    "title": "Repeated identical tool calls and polling loops that make no progress",
+    "description": "The agent frequently issues the same tool call many times in a row — re-running an unchanged command, polling a status/registry, or re-checking the same output — instead of switching approach, using a blocking wait, or stopping. This burns turns and context and can loop hundreds of times without progress. It appears both in interactive sessions and in spawned planner/worker sub-sessions, so it is cross-project.",
+    "verdict": "adopt",
+    "proposal": {
+      "action": "update",
+      "path": "AGENTS.md",
+      "title": "Ban identical tool-call repeats and status-polling loops"
+    },
+    "maxSimilarityToOther": 0.5603650110162628
+  },
+  {
+    "id": "windows-path-resolution",
+    "title": "Path resolution errors on Windows (MSYS vs native paths, /tmp, /d/ vs D:/)",
+    "description": "The agent mixes MSYS/Git-Bash paths and native Windows paths, so files written under one view are not found under another and commands/paths get mangled. This produces repeated FileNotFoundError/ENOENT and wasted debugging across Windows-hosted repos.",
+    "verdict": "adopt",
+    "proposal": {
+      "action": "add",
+      "path": "skills/windows-path-resolution/SKILL.md",
+      "title": "Canonical Windows path handling for MSYS/Git-Bash vs native tools"
+    },
+    "maxSimilarityToOther": 0.42380755508901735
+  },
+  {
+    "id": "long-command-timeouts",
+    "title": "Long-running commands hit timeouts and are retried with the same insufficient limit",
+    "description": "Builds, tests, network fetches, and CI waits routinely exceed the default command timeout, producing 'Command timed out after N seconds'; the agent often retries with the same too-small timeout or no budget. This wastes time and sometimes fails a step purely on timeout. Recurring across projects.",
+    "verdict": "reject",
+    "proposal": {
+      "action": "add",
+      "path": "skills/long-operation-timeouts/SKILL.md",
+      "title": "Add timeout discipline for long-running commands"
+    },
+    "maxSimilarityToOther": 0.5127450942927773
+  },
+  {
+    "id": "edit-anchor-matching",
+    "title": "Edit tool failures from non-exact oldText, non-unique anchors, and line-ending mismatch",
+    "description": "Edits are repeatedly rejected because oldText does not match the file byte-for-byte (whitespace, CRLF vs LF), because the snippet occurs multiple times and is not unique, or because too little context is supplied. The agent often has read the file but still fails, then retries several times. This is cross-project and very frequent.",
+    "verdict": "adopt",
+    "proposal": {
+      "action": "add",
+      "path": "skills/edit-anchor-matching/SKILL.md",
+      "title": "Byte-exact, unique edit anchors with CRLF/LF detection"
+    },
+    "maxSimilarityToOther": 0.5603650110162628
+  },
+  {
+    "id": "invalid-tool-arguments",
+    "title": "Malformed tool calls: missing required fields, wrong types, invalid actions, incompatible options",
+    "description": "The agent submits tool calls that violate the tool schema — omitting required fields (path, oldText, pattern, query), passing wrong types, using an action not in the enum, or combining options that are mutually exclusive. Each produces a validation error and a retry, and users sometimes have to point out the calls are malformed. Recurring across projects and tools.",
+    "verdict": "reject",
+    "proposal": {
+      "action": "update",
+      "path": "AGENTS.md",
+      "title": "Require exact tool-schema conformance on every call"
+    },
+    "maxSimilarityToOther": 0.517876938203423
+  },
+  {
+    "id": "shell-string-escaping",
+    "title": "Shell quoting/escaping and inline-script failures corrupt commands and data",
+    "description": "Complex shell commands with nested quotes, heredocs, or inline python/js scripts break with syntax errors or silently mangle data (unicode escapes, literal \\n, JSON reformatting). The agent then re-derives the command or repairs corrupted data. Recurring across projects.",
+    "verdict": "adopt",
+    "proposal": {
+      "action": "add",
+      "path": "skills/shell-escaping-safety/SKILL.md",
+      "title": "Add shell-escaping safety skill: write script files instead of inlining quoted code"
+    },
+    "maxSimilarityToOther": 0.47384951188374813
+  },
+  {
+    "id": "model-provider-preflight",
+    "title": "Work launched with unavailable or constraint-violating models/providers fails at startup",
+    "description": "Campaigns, subagents, and reviews are started with models that are not in the active registry, are outside the allowed scope, violate constraints (e.g., reviewer must differ from worker), or whose provider credentials are expired — so the run dies before doing work and reviews stay blocked. Availability is discovered only after repeated failures. Recurring across multi-provider setups.",
+    "verdict": "adopt",
+    "proposal": {
+      "action": "add",
+      "path": "skills/model-provider-preflight/SKILL.md",
+      "title": "Preflight model/provider availability before launching work"
+    },
+    "maxSimilarityToOther": 0.4205709001658418
+  }
+]

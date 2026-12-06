@@ -1,0 +1,8 @@
+{
+  "dedupHigh": 0.61,
+  "consolidateLow": 0.474,
+  "observedMin": 0.271,
+  "observedMax": 0.56,
+  "samples": 21,
+  "note": "Seven historical proposals give conservative bounds, not statistical proof."
+}
