@@ -1242,6 +1242,30 @@ test("failed hooks roll back only Retro-owned index entries and file contents", 
   }
 });
 
+test("two adoptions preserve the first commit when the second hook fails", async () => {
+  const fx = setupFixture();
+  try {
+    const hooks = path.join(fx.harnessRepo, ".git", "hooks");
+    runGit(fx.harnessRepo, ["config", "core.hooksPath", hooks]);
+    fs.writeFileSync(path.join(hooks, "pre-commit"), [
+      "#!/bin/sh",
+      "n=0",
+      "test ! -f .git/hook-count || n=$(cat .git/hook-count)",
+      "n=$((n + 1)); echo $n > .git/hook-count",
+      "test $n -lt 2",
+      "",
+    ].join("\n"), { mode: 0o755 });
+    const result = await runRetro(fx.config, {
+      llm: twoPhaseLlm(checkpointProposalList, () => adoptVerdict),
+    });
+    assert.equal(result.adopted.length, 1);
+    assert.equal(result.skipped.length, 1);
+    assert.equal(fs.readFileSync(path.join(fx.harnessRepo, ".git", "hook-count"), "utf8").trim(), "2");
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
 test("failed adoption removes its added files and restores its pruned eval", async () => {
   const fx = setupFixture();
   try {
