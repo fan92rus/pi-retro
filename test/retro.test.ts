@@ -23,6 +23,7 @@ import piRetroExtension, {
 } from "../extension/index.ts";
 import { createFetchLlmClient, extractJson, type LlmClient, type LlmPrompt, type LlmStreamEvent } from "../extension/llm.ts";
 import { estimateTokens } from "../extension/roi.ts";
+import { createRunLog } from "../extension/run-log.ts";
 import { estimateHistoricalSavings, formatRetroSummary, parseIssues, parseJudgeVerdict, parseProposals, parseReviewVerdict, parseSingleProposal, runRetro, checkpointPathFor, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
 import { ensureSymlink, modelConfigFromRegistry, setupHarnessRepo } from "../extension/setup.ts";
 
@@ -172,6 +173,28 @@ function reviewStageLlm(
 }
 
 const adoptVerdict = JSON.stringify({ verdict: "adopt", reason: "ok", oscillationRisk: "none" });
+
+test("run freezes the prompt hash and includes it in the judge decision prompt", async () => {
+  const fx = setupFixture();
+  try {
+    const proposal: TestProposal = { id: "frozen", action: "add", path: "skills/test/SKILL.md", title: "Test", rationale: "Evidence-backed test proposal.", evidence: ["sess-abc: timeout"], historyCheck: "No prior change.", content: "---\nname: test\ndescription: Test skill\n---\n" };
+    let judgePrompt = "";
+    const runLog = createRunLog(fx.config, "dry-run", "tree");
+    await runRetro(fx.config, {
+      dryRun: true,
+      runLog,
+      llm: twoPhaseLlm([proposal], (_proposal, prompt) => {
+        judgePrompt = prompt.user;
+        return adoptVerdict;
+      }),
+    });
+    const match = /PROMPT VERSION HASH: ([a-f0-9]{64})/.exec(judgePrompt);
+    assert.ok(match, "judge prompt lacks frozen prompt hash");
+    assert.notEqual(match[1], "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
 
 test("exact content hash deduplicates before reviewer and judge", async () => {
   const fx = setupFixture();
