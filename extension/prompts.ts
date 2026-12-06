@@ -216,6 +216,45 @@ export function validateReviewReplacement(proposal: Proposal, draftId?: string):
   }
 }
 
+function rejectDuplicateJsonKeys(json: string): void {
+  let index = 0;
+  const whitespace = () => { while (/\s/.test(json[index] ?? "")) index++; };
+  const readString = (): string => {
+    const start = index++;
+    while (index < json.length) {
+      if (json[index] === "\\") index += 2;
+      else if (json[index++] === '"') return JSON.parse(json.slice(start, index)) as string;
+    }
+    throw new Error("Invalid JSON string.");
+  };
+  const value = (): void => {
+    whitespace();
+    if (json[index] === "{") {
+      index++;
+      whitespace();
+      const keys = new Set<string>();
+      if (json[index] === "}") { index++; return; }
+      while (true) {
+        whitespace();
+        const key = readString();
+        if (keys.has(key)) throw new Error(`Duplicate review output key: '${key}'.`);
+        keys.add(key);
+        whitespace(); index++; // colon; JSON.parse already validated syntax
+        value(); whitespace();
+        if (json[index++] === "}") return;
+      }
+    }
+    if (json[index] === "[") {
+      index++; whitespace();
+      if (json[index] === "]") { index++; return; }
+      while (true) { value(); whitespace(); if (json[index++] === "]") return; }
+    }
+    if (json[index] === '"') { readString(); return; }
+    while (index < json.length && !/[\\s,\]}]/.test(json[index]!)) index++;
+  };
+  value();
+}
+
 export function parseReviewVerdict(rawText: string, draftId?: string): ReviewVerdict {
   const reply = rawText.trim();
   const fence = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(reply);
@@ -225,6 +264,7 @@ export function parseReviewVerdict(rawText: string, draftId?: string): ReviewVer
   } catch {
     throw new Error("Review output must contain exactly one valid JSON verdict.");
   }
+  rejectDuplicateJsonKeys(fence?.[1] ?? reply);
   if (Array.isArray(parsed)) {
     if (parsed.length !== 1) {
       throw new Error("Review output must contain exactly one verdict.");
