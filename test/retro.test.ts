@@ -24,7 +24,7 @@ import piRetroExtension, {
 import { createFetchLlmClient, extractJson, type LlmClient, type LlmPrompt, type LlmStreamEvent } from "../extension/llm.ts";
 import { estimateTokens } from "../extension/roi.ts";
 import { createRunLog } from "../extension/run-log.ts";
-import { estimateHistoricalSavings, formatRetroSummary, parseIssues, parseJudgeVerdict, parseProposals, parseReviewVerdict, parseSingleProposal, runRetro, checkpointPathFor, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
+import { estimateHistoricalSavings, formatRetroSummary, parseIssues, parseJudgeVerdict, parseProposals, parseReviewVerdict, parseSingleProposal, runRetro, stageSelfProposals, checkpointPathFor, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
 import { ensureSymlink, modelConfigFromRegistry, setupHarnessRepo } from "../extension/setup.ts";
 
 function setupFixture(): {
@@ -2680,6 +2680,52 @@ test("/retro streams thinking in the normal read area (aboveEditor widget) while
     assert.ok(statusSnapshots.every((s) => !s.includes("Reading sessions carefully.")));
   } finally {
     globalThis.fetch = originalFetch;
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("/retro apply <id> applies a staged self proposal", async () => {
+  const fx = setupFixture();
+  const previousStagedDir = process.env.RETRO_STAGED_DIR;
+  process.env.RETRO_STAGED_DIR = path.join(fx.rootDir, "staged");
+  try {
+    const ids = stageSelfProposals([
+      {
+        proposal: {
+          id: "apply-me",
+          action: "add",
+          path: "skills/apply/SKILL.md",
+          title: "Apply staged proposal",
+          rationale: "Evidence-backed test proposal.",
+          evidence: [],
+          historyCheck: "none",
+          content: "# Skill\n\nApply explicitly.\n",
+        },
+        promptHash: "test-prompt-hash",
+        harnessRepo: fx.harnessRepo,
+      },
+    ]);
+    assert.deepEqual(ids, ["apply-me"]);
+
+    const notifications: string[] = [];
+    let reloads = 0;
+    const ctx: PiCommandContext = {
+      ui: {
+        notify(message) {
+          notifications.push(message);
+        },
+      },
+      async reload() {
+        reloads += 1;
+      },
+    };
+    await handleRetroCommand("apply apply-me", ctx, fx.configPath);
+    assert.equal(reloads, 1);
+    assert.match(notifications.join("\n"), /Applied staged proposal apply-me/);
+    assert.equal(fs.readFileSync(path.join(fx.harnessRepo, "skills/apply/SKILL.md"), "utf8"), "# Skill\n\nApply explicitly.\n");
+  } finally {
+    if (previousStagedDir === undefined) delete process.env.RETRO_STAGED_DIR;
+    else process.env.RETRO_STAGED_DIR = previousStagedDir;
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }
 });

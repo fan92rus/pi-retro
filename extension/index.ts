@@ -39,6 +39,7 @@ import {
   type PiWidgetFactory,
 } from "./pi-types.ts";
 import {
+  applyStagedProposal,
   clearCheckpoint,
   loadCheckpoint,
   runRetro,
@@ -436,6 +437,26 @@ export async function handleRetroCommand(
     const msg = err instanceof Error ? err.message : String(err);
     ctx.ui.notify(`${msg}\nRun /retro setup inside pi to configure pi-retro.`, "error");
     return;
+  }
+
+  if (subcommand === "apply") {
+    const id = tokens[1] ?? "";
+    if (!id) {
+      ctx.ui.notify("Usage: /retro apply <staged-proposal-id>", "error");
+      return;
+    }
+    try {
+      const result = applyStagedProposal(id);
+      ctx.ui.notify(`Applied staged proposal ${id} to ${result.path}. Reloading pi…`, "info");
+      await ctx.reload();
+      return;
+    } catch (err) {
+      ctx.ui.notify(
+        `pi-retro apply failed: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+      );
+      return;
+    }
   }
 
   if (subcommand === "status") {
