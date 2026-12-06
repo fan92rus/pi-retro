@@ -1156,6 +1156,8 @@ export async function runRetro(
                 oscillationRisk: stagedVerdict.oscillationRisk,
                 decisionSha,
               });
+              stagedAdopted = stagedAdopted.filter((item) => item.proposal.id !== stagedProp.id);
+              persistProgress(issues.length);
             }
             lastOutcome = `rejected batch (${stagedAdopted.length}): ${truncateText(benchReason, 140)}`;
           }
@@ -1234,6 +1236,8 @@ export async function runRetro(
               reason: stagedVerdict.reason,
               ...(benchmarkSummary ? { benchmarkSummary } : {}),
             });
+            stagedAdopted = stagedAdopted.filter((item) => item.proposal.id !== stagedProp.id);
+            persistProgress(issues.length);
           } else {
             skipped.push({
               id: stagedProp.id,
