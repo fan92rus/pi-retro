@@ -17,10 +17,36 @@ test("replay benchmark enforces duplicate recall and zero false consolidation", 
   assert.equal(evaluate([{ kind: "duplicate", similarity: 0.5 }, ...scores.slice(4)], { dedupHigh: 0.61, consolidateLow: 0.474 }).flaggedDuplicates, 1);
 });
 
-test("benchmark ledger records a repo-relative threshold source", () => {
+test("evaluate passes at the exact replay decision boundaries", () => {
+  const thresholds = { dedupHigh: 0.61, consolidateLow: 0.474 };
+  const boundary = [
+    { kind: "duplicate", similarity: 0.474 },
+    { kind: "duplicate", similarity: 0.474 },
+    { kind: "duplicate", similarity: 0.3 },
+    { kind: "duplicate", similarity: 0.2 },
+    { kind: "nonDuplicate", similarity: 0.4739 },
+    { kind: "nonDuplicate", similarity: 0.1 },
+  ];
+  const passed = evaluate(boundary, thresholds);
+  assert.equal(passed.flaggedDuplicates, 2);
+  assert.equal(passed.falseConsolidations, 0);
+  assert.equal(passed.pass, true);
+
+  const falseConsolidation = boundary.map((score, index) => index === 4 ? { ...score, similarity: 0.474 } : score);
+  const failed = evaluate(falseConsolidation, thresholds);
+  assert.equal(failed.falseConsolidations, 1);
+  assert.equal(failed.pass, false);
+});
+
+test("benchmark ledger correction keeps a repo-relative threshold source", () => {
   const lines = fs.readFileSync(new URL("../.auto/log.jsonl", import.meta.url), "utf8").trim().split(/\r?\n/);
-  const record = JSON.parse(lines.at(-1)!);
-  assert.match(record.type, /^retro-replay-benchmark/);
-  assert.equal(record.thresholdSource, "test/fixtures/retro-calibration.json");
-  assert.doesNotMatch(record.thresholdSource, /pi-agile-worktrees/);
+  const records = lines.map((line) => JSON.parse(line));
+  const original = records.find((record) => record.type === "retro-replay-benchmark" && record.runId === "56cca2df-9d1f-4bcf-b7d6-b42ab99f6c6c");
+  assert.ok(original);
+  assert.match(original.thresholdSource, /pi-agile-worktrees/);
+
+  const correction = records.find((record) => record.type === "retro-replay-benchmark-correction" && record.correctsRunId === original.runId);
+  assert.ok(correction);
+  assert.equal(correction.thresholdSource, "test/fixtures/retro-calibration.json");
+  assert.doesNotMatch(correction.thresholdSource, /pi-agile-worktrees/);
 });
