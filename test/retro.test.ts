@@ -623,13 +623,14 @@ test("runRetro fails closed when Judge throws network error or returns malformed
 });
 
 test("createFetchLlmClient supports openai-compatible and anthropic endpoints", async () => {
-  const requests: Array<{ url: string; headers: Record<string, string>; body: unknown }> = [];
+  const requests: Array<{ url: string; headers: Record<string, string>; body: unknown; redirect?: RequestRedirect }> = [];
   const fakeFetch: typeof fetch = async (input, init) => {
     const url = String(input);
     requests.push({
       url,
       headers: (init?.headers ?? {}) as Record<string, string>,
       body: JSON.parse(String(init?.body ?? "{}")),
+      redirect: init?.redirect,
     });
 
     if (url.includes("/chat/completions")) {
@@ -653,6 +654,7 @@ test("createFetchLlmClient supports openai-compatible and anthropic endpoints", 
   assert.equal(openAiReply, "openai-ok");
   assert.equal(requests[0]?.url, "http://localhost:1234/v1/chat/completions");
   assert.equal(requests[0]?.headers.Authorization, "Bearer k1");
+  assert.equal(requests[0]?.redirect, "error");
 
   const anthropicReply = await client.complete(
     { provider: "anthropic", baseUrl: "https://api.anthropic.com", model: "claude", apiKey: "k2" },
@@ -661,6 +663,35 @@ test("createFetchLlmClient supports openai-compatible and anthropic endpoints", 
   assert.equal(anthropicReply, "anthropic-ok");
   assert.equal(requests[1]?.url, "https://api.anthropic.com/v1/messages");
   assert.equal(requests[1]?.headers["x-api-key"], "k2");
+  assert.equal(requests[1]?.redirect, "error");
+});
+
+test("createFetchLlmClient rejects redirects before registry credentials reach another origin", async () => {
+  const requests: string[] = [];
+  const redirectingFetch: typeof fetch = async (input, init) => {
+    requests.push(String(input));
+    assert.equal(init?.redirect, "error");
+    if (requests.length === 1 || requests.length === 2) {
+      throw new TypeError("redirect mode is error");
+    }
+    throw new Error("unexpected second-origin request");
+  };
+  const client = createFetchLlmClient(redirectingFetch, async () => ({
+    apiKey: "registry-secret",
+    headers: { "X-Registry-Token": "registry-token" },
+  }));
+  const prompt = { system: "s", user: "u" };
+
+  await assert.rejects(() => client.complete(
+    { provider: "openai-compatible", baseUrl: "https://registry.example/v1", model: "m" }, prompt,
+  ), /redirect mode is error/);
+  await assert.rejects(() => client.complete(
+    { provider: "anthropic", baseUrl: "https://registry.example", model: "m" }, prompt,
+  ), /redirect mode is error/);
+  assert.deepEqual(requests, [
+    "https://registry.example/v1/chat/completions",
+    "https://registry.example/v1/messages",
+  ]);
 });
 
 test("createFetchLlmClient uses pi-resolved auth and lets explicit config keys win", async () => {

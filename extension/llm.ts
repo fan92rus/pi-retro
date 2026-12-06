@@ -449,6 +449,7 @@ export function createFetchLlmClient(
           method: "POST",
           headers,
           signal,
+          redirect: "error",
           body: JSON.stringify(body),
         });
 
@@ -492,6 +493,7 @@ export function createFetchLlmClient(
           method: "POST",
           headers,
           signal,
+          redirect: "error",
           body: JSON.stringify(body),
         });
 
