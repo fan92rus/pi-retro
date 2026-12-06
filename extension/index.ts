@@ -47,7 +47,8 @@ import {
   type RetroStreamEvent,
 } from "./retro.ts";
 import { formatPayback } from "./roi.ts";
-import { countSessions } from "./sessions.ts";
+import { countSessions, formatSessionDigests } from "./sessions.ts";
+import { collectSelfSessions } from "./self-sessions.ts";
 import {
   DEFAULT_HARNESS_REPO,
   defaultAgentsSymlinkPath,
@@ -602,8 +603,18 @@ export async function handleRetroCommand(
     return;
   }
 
-  if (subcommand === "" || subcommand === "dry-run") {
+  if (subcommand === "" || subcommand === "dry-run" || subcommand === "--self") {
+    const selfMode = subcommand === "--self";
     const dryRun = subcommand === "dry-run";
+    if (selfMode) {
+      try {
+        const result = collectSelfSessions({ runLogPath: path.join(path.dirname(config.stateFile), "run.jsonl"), maxExcerptChars: config.maxExcerptChars, maxSessionsPerRun: config.maxSessionsPerRun });
+        ctx.ui.notify(formatSessionDigests(result.digests), "info");
+      } catch {
+        ctx.ui.notify("Unable to read valid retro run logs.", "error");
+      }
+      return;
+    }
     const checkpoint = dryRun ? null : loadCheckpoint(config.stateFile);
     if (checkpoint) {
       ctx.ui.notify(
