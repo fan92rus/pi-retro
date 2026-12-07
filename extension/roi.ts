@@ -56,6 +56,20 @@ const STOPWORDS = new Set([
   "used",
   "instead",
   "without",
+  "verify",
+  "ensure",
+  "check",
+  "reading",
+  "editing",
+  "existence",
+  "missing",
+  "acceptance",
+  "error",
+  "read",
+  "edit",
+  "file",
+  "loop",
+  "precheck",
 ]);
 
 export interface HistoricalSavingsEstimate {
@@ -90,7 +104,7 @@ function extractProposalKeywords(proposal: Proposal): string[] {
   }
   return [...counts.entries()]
     .sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)
-    .slice(0, 8)
+    .slice(0, 12)
     .map(([word]) => word);
 }
 

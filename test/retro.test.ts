@@ -3161,3 +3161,29 @@ test("enforcement signals survive abort + checkpoint resume", async () => {
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }
 });
+
+test("ROI keyword matching: ENOENT proposals match real ENOENT friction, generic phrasing does not", async () => {
+  const { estimateHistoricalSavings } = await import("../extension/roi.ts");
+  const { buildSessionDigest } = await import("../extension/sessions.ts");
+  const records = [
+    { type: "session", version: 3, id: "roi-sess" },
+    { type: "message", id: "1", parentId: null, message: { role: "user", content: "run build" } },
+    { type: "message", id: "2", parentId: "1", message: { role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: "missing.mjs" } }] } },
+    { type: "message", id: "3", parentId: "2", message: { role: "toolResult", toolName: "read", isError: true, content: "ENOENT: no such file or directory, access '/x/missing.mjs'" } },
+  ];
+  const raw = records.map((r) => JSON.stringify(r)).join("\n");
+  const digest = buildSessionDigest(raw, "/x/proj/roi-sess.jsonl", 1000, 300);
+  const proposal = {
+    id: "p", action: "add", path: "skills/precheck/SKILL.md",
+    title: "Verify path existence before reading and after any ENOENT",
+    rationale: "Workers attempt to read files that do not exist and loop; a precheck rule stops the retry.",
+    evidence: ["read error: ENOENT: no such file or directory"],
+    historyCheck: "none", content: "x",
+  };
+  const est = estimateHistoricalSavings(proposal as never, [digest]);
+  assert.ok(est.matchingFrictionTurns >= 1, `ENOENT proposal must match ENOENT friction, got ${est.matchingFrictionTurns}`);
+
+  const generic = { ...proposal, title: "Improve the overall workflow quality", evidence: ["sessions showed problems"] };
+  const est2 = estimateHistoricalSavings(generic as never, [digest]);
+  assert.equal(est2.matchingFrictionTurns, 0, "generic proposal must not match");
+});
