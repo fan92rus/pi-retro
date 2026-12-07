@@ -61,6 +61,10 @@ You can override the config file path with the `PI_RETRO_CONFIG` environment var
 | `benchmark` | No | *(see below)* | Settings for the end-of-run real headless `pi` batch A/B benchmark gate and counterfactual friction eval auto-capture. |
 | `enforcement` | No | *(see below)* | Settings for enforcement-signal tickets: judge/skip duplicate rejections become bd tasks because "the rule already exists" means the rule is being violated. |
 
+### Tool Inventory
+
+Every `/retro` run shows the machine's live pi tool arsenal to all four LLM phases (issue spotter, proposer, reviewer, judge) as an `AVAILABLE TOOLS (THIS MACHINE)` section: name, usage guidance and namespace for every tool with `direct`/`model-only` exposure. Live `/retro` reads the host session's tools (`ctx.getAllTools()`, zero cost); node drivers can pass the same data via `runRetro` option `toolInventory` (rendered string from `collectToolInventory()` in `extension/tool-inventory.ts`, which falls back to a throwaway headless pi session via `createAgentSession`). This lets tool-choice friction (e.g. chained bash grep where `ffgrep`/`ctx_grep` exist) be reported with the better tool named from the real inventory, and lets proposals name only tools that actually exist on the machine. The section renders as `(not collected)` for callers that do not pass it.
+
 ### Enforcement Config Fields (`enforcement`)
 
 | Field | Required | Default | Description |
