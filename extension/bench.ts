@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -360,12 +360,20 @@ function buildEvalUserPrompt(evalCase: BenchEvalCase): string {
     const turns = evalCase.context
       .map((t) => `${t.role.toUpperCase()}: ${t.text}`)
       .join("\n");
-    return [
+    const lines = [
       "Here is the recent conversation context from a coding session:",
       turns,
+    ];
+    if (evalCase.avoidedMistake) {
+      lines.push("", `The previous attempt then hit this friction: ${evalCase.avoidedMistake}`);
+    }
+    lines.push(
       "",
-      "Respond as the assistant with your exact next action/plan.",
-    ].join("\n");
+      "Respond as the assistant with your exact next action/plan. The referenced files are",
+      "not available to you here — do not ask for file contents; state the concrete steps you",
+      "would take (tools, exact anchors/commands) to resolve the friction.",
+    );
+    return lines.join("\n");
   }
   return evalCase.prompt ?? "";
 }
@@ -546,7 +554,30 @@ function buildSingleJudgePrompt(
   return { system, user };
 }
 
-const AGENT_AUTH_FILES = ["auth.json", "models.json", "settings.json"] as const;
+const AGENT_AUTH_FILES = ["auth.json", "models.json"] as const;
+
+/**
+ * settings.json is sanitized, not copied: the user's file lists 20+ extension packages
+ * whose bridges (MCP, intercom, chrome…) hang or slow headless benchmark runs (verified:
+ * a minimal agent dir answers in ~9s, the user's settings never terminate). Benchmark
+ * runs need only model defaults; extensions are harness-independent noise.
+ */
+function sanitizeSettingsForBench(sourceAgentDir: string, agentDir: string): void {
+  const src = path.join(sourceAgentDir, "settings.json");
+  if (!fs.existsSync(src)) {
+    return;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(src, "utf8")) as Record<string, unknown>;
+    const minimal: Record<string, unknown> = {};
+    for (const key of ["defaultProvider", "defaultModel", "defaultThinkingLevel", "retry"] as const) {
+      if (parsed[key] !== undefined) minimal[key] = parsed[key];
+    }
+    fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify(minimal, null, 2) + "\n", "utf8");
+  } catch {
+    // Unreadable settings: bench runs without model defaults rather than hanging.
+  }
+}
 
 /**
  * Materialize a harness tree into an ephemeral isolated `PI_CODING_AGENT_DIR`.
@@ -573,6 +604,7 @@ export function materializeHarnessAgentDir(
       }
     }
   }
+  sanitizeSettingsForBench(resolvedSource, agentDir);
 
   for (const file of tree) {
     if (file.path === "DECISIONS.md" || isProtectedEvalPath(file.path)) {
@@ -599,29 +631,49 @@ function execPiAsync(
   },
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFile(
-      piCommand,
-      args,
-      {
-        cwd: options.cwd,
-        env: options.env,
-        signal: options.signal,
-        encoding: "utf8",
-        maxBuffer: 10 * 1024 * 1024,
-      },
-      (err, stdout, stderr) => {
-        if (err) {
-          const detail = stderr?.trim() || err.message;
-          reject(
-            new Error(
-              `pi benchmark execution failed (${piCommand}): ${scrubSecrets(detail.slice(0, 400))}`,
-            ),
-          );
-          return;
-        }
-        resolve({ stdout: stdout ?? "", stderr: stderr ?? "" });
-      },
-    );
+    // execFile's error-first callback loses pi's stdout on Windows (pipe close race —
+    // verified live: exit 0, stdout ""). spawn with explicit data-event collection is
+    // reliable there; on POSIX it behaves identically. The Windows npm shim (pi.cmd)
+    // needs shell mode since Node 20.12 (CVE-2024-27980); .sh fakes in tests need none.
+    const useShell = process.platform === "win32";
+    const child = spawn(piCommand, args, {
+      cwd: options.cwd,
+      env: options.env,
+      signal: options.signal,
+      shell: useShell,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("error", (err) => {
+      reject(
+        new Error(
+          `pi benchmark execution failed (${piCommand}): ${scrubSecrets(err.message.slice(0, 400))}`,
+        ),
+      );
+    });
+    child.on("close", (code, signalReceived) => {
+      if (options.signal.aborted) {
+        reject(new Error(`pi benchmark execution aborted (${piCommand})`));
+        return;
+      }
+      if (code !== 0) {
+        const detail = stderr.trim() || `exited ${code}${signalReceived ? ` (${signalReceived})` : ""}`;
+        reject(
+          new Error(
+            `pi benchmark execution failed (${piCommand}): ${scrubSecrets(detail.slice(0, 400))}`,
+          ),
+        );
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
   });
 }
 
@@ -673,8 +725,14 @@ export function createPiCliRunner(options: PiCliRunnerOptions = {}): HarnessRunn
         if (options.usage) {
           options.usage.tokens += sumSessionTokens(sessionDir);
         }
-        fs.rmSync(workspaceDir, { recursive: true, force: true });
-        fs.rmSync(agentDir, { recursive: true, force: true });
+        // Windows can hold a transient lock on the just-exited child's cwd (EBUSY);
+        // a failed cleanup must never mask the evaluation result that already ran.
+        try {
+          fs.rmSync(workspaceDir, { recursive: true, force: true });
+          fs.rmSync(agentDir, { recursive: true, force: true });
+        } catch {
+          // Leftover temp dirs are harmless; OS temp cleanup handles them.
+        }
       }
     },
   };
