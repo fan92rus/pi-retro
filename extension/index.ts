@@ -52,6 +52,7 @@ import {
 import { formatPayback } from "./roi.ts";
 import { countSessions, formatSessionDigests } from "./sessions.ts";
 import { collectSelfSessions } from "./self-sessions.ts";
+import { formatToolInventory, toInventoryRows } from "./tool-inventory.ts";
 import {
   defaultAgentsSymlinkPath,
   ensureSymlink,
@@ -780,8 +781,15 @@ export async function handleRetroCommand(
 
     const retroAuthResolver = createPiAuthResolver(ctx.modelRegistry);
     const retroFetchLlm = createFetchLlmClient(fetch, retroAuthResolver);
+    // Live session tools → "AVAILABLE TOOLS" section for all four retro phases.
+    // Structural call: real pi contexts provide getAllTools, tests/stubs may not.
+    const toolInventoryText =
+      typeof ctx.getAllTools === "function"
+        ? formatToolInventory(toInventoryRows(ctx.getAllTools()))
+        : undefined;
     const runPromise = runRetro(config, {
       dryRun,
+      toolInventory: toolInventoryText,
       llm:
         llmOverride ??
         createPiNativeLlmClient(ctx.modelRegistry, {

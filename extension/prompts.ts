@@ -389,6 +389,7 @@ export function buildReviewPrompt(params: {
   gitHistory: string;
   decisions: string;
   sessionDigestsText: string;
+  toolInventoryText?: string;
 }): { system: string; user: string } {
   const system = [
     "You are the Proposal Reviewer in pi-retro — an adversarial checker BETWEEN the proposer and the judge. Adopted proposals are auto-committed without human diff review, so your job is to catch weak proposals before the judge wastes a call on them.",
@@ -422,6 +423,7 @@ function harnessContextUser(params: {
   gitHistory: string;
   decisions: string;
   sessionDigestsText: string;
+  toolInventoryText?: string;
 }): string {
   return [
     "=== CURRENT HARNESS TREE ===",
@@ -432,6 +434,9 @@ function harnessContextUser(params: {
     "",
     "=== DECISIONS.MD (PREVIOUSLY REJECTED PROPOSALS) ===",
     params.decisions || "(empty)",
+    "",
+    "=== AVAILABLE TOOLS (THIS MACHINE, FROM THE LIVE PI SESSION) ===",
+    params.toolInventoryText || "(not collected)",
     "",
     "=== RECENT SCRUBBED SESSION FRICTION DIGESTS ===",
     params.sessionDigestsText,
@@ -449,6 +454,7 @@ export function buildIssuePrompt(params: {
   decisions: string;
   sessionDigestsText: string;
   maxIssues: number;
+  toolInventoryText?: string;
 }): { system: string; user: string } {
   const system = [
     "You are the Issue Spotter in pi-retro, an offline self-improvement loop for an AI coding agent harness.",
@@ -463,7 +469,7 @@ export function buildIssuePrompt(params: {
     "4. ANTI-OSCILLATION: Inspect the COMPLETE git history and DECISIONS.md. Do not re-report an issue whose fix was already adopted, nor a previously rejected idea, unless new evidence shows it still recurs.",
     "5. ALREADY COVERED = SUPPRESSED, not invisible: Before reporting an issue, check the CURRENT HARNESS TREE and the content of existing AGENTS.md/skills it names. If an existing rule already states the same point — even in different words — do NOT add it to \"issues\"; instead add one entry to the top-level \"suppressed\" array (same JSON object, kind = \"suppressed\") with coveredBy naming the existing rule/file and the same session evidence. A covered rule that still gets violated is an enforcement problem the owner must see. Paraphrase-duplication counts as duplication.",
     "6. Classify every issue with kind: harness_patch, code_issue, or tool_plugin_idea. For code_issue include evidenceRefs, targetPath, acceptance, and testCommand; all must be nonempty strings (evidenceRefs is an array).",
-    "6b. TOOL CHOICE is a first-class friction source: assistant turns show the tools called with short argument previews. When the agent repeatedly picks a slow, unavailable, or otherwise worse tool while a faster/better equivalent is available — e.g. shelling out to raw grep/find/cat when dedicated search/read tools exist — report the issue even though no tool ever errored. Cite the repeated pattern, not one call. Classify it harness_patch when the fix is a harness rule, tool_plugin_idea when the fix is a missing tool or plugin. Merge all tool-choice evidence into one issue, not one per tool pair.",
+    "6b. TOOL CHOICE is a first-class friction source: assistant turns show the tools called with short argument previews, and the AVAILABLE TOOLS section lists every tool actually loaded on this machine (name — when to use it). When the agent repeatedly picks a slow, unavailable, or otherwise worse tool while a tool from AVAILABLE TOOLS is a clearly better fit — e.g. shelling out to raw grep/find/cat when dedicated search/read tools exist — report the issue even though no tool ever errored, and NAME the better tool from the list in the issue description. Cite the repeated pattern, not one call. Classify it harness_patch when the fix is a harness rule, tool_plugin_idea when the fix is a missing tool or plugin. Merge all tool-choice evidence into one issue, not one per tool pair.",
     "7. Describe the problem only — do NOT prescribe a file, action, or solution (that is the proposal phase).",
     "8. Return ONLY a strict JSON array of typed issues (no markdown commentary outside JSON):",
     "[",
@@ -493,6 +499,7 @@ export function buildDraftPrompt(params: {
   sessionDigestsText: string;
   agentsMdTokens: number;
   maxAgentsMdTokens: number;
+  toolInventoryText?: string;
 }): { system: string; user: string } {
   const system = [
     "You are the Proposer in pi-retro. Draft ONE complete, high-leverage proposal (solution) that addresses the issue below.",
@@ -503,6 +510,7 @@ export function buildDraftPrompt(params: {
     "2. Allowed actions: \"add\", \"update\", \"expand\", or \"shrink\" (pruning bloat is encouraged).",
     "3. Cite concrete session evidence (session ID + quote/pattern) and explain why the fix is a general rule rather than a one-off patch.",
     "3b. CONSOLIDATE FIRST: Use the CURRENT HARNESS TREE to find the existing skill or AGENTS.md that covers the topic. Prefer a behavior-preserving shrink or consolidation, a targeted update/expansion, or a useful helper script in that existing skill. Use a new skills/<name>/ directory only when no existing file covers the topic.",
+    "3c. TOOL NAMES MUST BE REAL: when the proposal tells the agent to use a tool, NAME it exactly as listed in AVAILABLE TOOLS (THIS MACHINE) below — never invent tool names. A rule naming a tool that is not actually loaded is worse than no rule.",
     "4. ANTI-OSCILLATION RULE: Check the COMPLETE git history and DECISIONS.md. NEVER re-introduce a reverted commit or previously rejected idea unless new session evidence directly addresses the original failure reason.",
     "5. SCOPE SAFETY: Only target relative paths inside the harness repo (never .., absolute paths, .git, or extension source code). Never delete DECISIONS.md.",
     `6. ${tokenEconomyRule(params.agentsMdTokens, params.maxAgentsMdTokens)}`,
@@ -542,6 +550,7 @@ export function buildJudgePrompt(params: {
   gitHistory: string;
   decisions: string;
   sessionDigestsText: string;
+  toolInventoryText?: string;
 }): { system: string; user: string } {
   const system = [
     "You are the independent Judge in pi-retro. You gate changes to the agent harness; adopted proposals are auto-committed without human diff review.",

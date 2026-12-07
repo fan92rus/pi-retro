@@ -7,7 +7,7 @@ import test from "node:test";
 import { loadState, saveState, validateConfig, type RetroConfig } from "../extension/config.ts";
 import { benchStatePathFor } from "../extension/bench.ts";
 import { getRecentCommits, runGit, trackHarnessChanges } from "../extension/git.ts";
-import { buildDraftPrompt, buildJudgePrompt, buildReviewPrompt } from "../extension/prompts.ts";
+import { buildDraftPrompt, buildIssuePrompt, buildJudgePrompt, buildReviewPrompt } from "../extension/prompts.ts";
 import piRetroExtension, {
   createPiAuthResolver,
   formatRetroStatus,
@@ -471,6 +471,43 @@ test("review repair keeps the exact original evidence and harness context", asyn
   } finally {
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }
+});
+
+test("tool inventory section reaches all four phase prompts when provided", () => {
+  const base = {
+    harnessTreeText: "AGENTS.md", gitHistory: "", decisions: "", sessionDigestsText: "",
+  };
+  const inventory = "ffgrep — prefer bare identifiers as patterns.";
+  const issue = buildIssuePrompt({ ...base, maxIssues: 3, toolInventoryText: inventory });
+  const issueNoInv = buildIssuePrompt({ ...base, maxIssues: 3 });
+  const proposal = parseSingleProposal(JSON.stringify(checkpointProposalList[0]));
+  const issueObj = checkpointIssues[0]!;
+  const draft = buildDraftPrompt({ ...base, issue: issueObj, issues: [issueObj], agentsMdTokens: 10, maxAgentsMdTokens: 100, toolInventoryText: inventory });
+  const review = buildReviewPrompt({ ...base, proposal, toolInventoryText: inventory });
+  const judge = buildJudgePrompt({ ...base, proposal, tokenRoiBrief: "", toolInventoryText: inventory });
+  for (const p of [issue, draft, review, judge]) {
+    assert.match(p.user, /=== AVAILABLE TOOLS \(THIS MACHINE, FROM THE LIVE PI SESSION\) ===/);
+    assert.match(p.user, /ffgrep — prefer bare identifiers as patterns\./);
+  }
+  // Without inventory the section renders as a placeholder, not a fabricated list.
+  assert.match(issueNoInv.user, /\(not collected\)/);
+  assert.doesNotMatch(issueNoInv.user, /ffgrep — prefer bare identifiers/);
+});
+
+// Spotter names the better tool from the list (rule 6b) and the drafter must not invent tool names (3c).
+test("tool-choice prompts reference the live inventory rules", () => {
+  const spotter = buildIssuePrompt({
+    harnessTreeText: "", gitHistory: "", decisions: "", sessionDigestsText: "", maxIssues: 3,
+  });
+  assert.match(spotter.system, /AVAILABLE TOOLS section lists every tool actually loaded on this machine/);
+  assert.match(spotter.system, /NAME the better tool from the list/);
+  const draft = buildDraftPrompt({
+    issue: checkpointIssues[0]!, issues: checkpointIssues,
+    harnessTreeText: "", gitHistory: "", decisions: "", sessionDigestsText: "",
+    agentsMdTokens: 10, maxAgentsMdTokens: 100,
+  });
+  assert.match(draft.system, /TOOL NAMES MUST BE REAL/);
+  assert.match(draft.system, /never invent tool names/);
 });
 
 test("prompts distinguish behavior-preserving shrink, existing-skill helpers, and new skills", () => {

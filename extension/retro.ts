@@ -200,6 +200,13 @@ export interface RetroRunOptions {
    * be lost between sessions. Fail-soft per signal; summary always reports them.
    */
   enforcementBd?: { parentEpic: string; cwd?: string };
+  /**
+   * Rendered live tool inventory (extension/tool-inventory.ts format) shown to all
+   * four LLM phases as "AVAILABLE TOOLS (THIS MACHINE)". Live /retro passes the
+   * host session's tools; headless drivers collect via createAgentSession. When
+   * omitted the section renders as "(not collected)" and phases see no list.
+   */
+  toolInventory?: string;
   nowIso?: string;
   authResolver?: PiAuthResolver;
   onProgress?: (progress: RetroProgress) => void;
@@ -718,6 +725,7 @@ async function runRetroImpl(
   // Calls = 1 issue-spotter + (draft + review + judge) per issue. With 0 = unlimited the
   // issue count is unknown until the spotter returns, so estimate only that call.
   const cap = config.maxProposalsPerRun;
+  const toolInventoryText = options.toolInventory;
   const initialCallEstimate = 1 + (cap > 0 ? CALLS_PER_ISSUE * cap : 0);
   const preIssuesRemaining = checkpoint ? CALLS_PER_ISSUE * checkpoint.pending.length : initialCallEstimate;
   emit({
@@ -997,6 +1005,7 @@ async function runRetroImpl(
       decisions: history.decisions,
       sessionDigestsText,
       maxIssues: cap,
+      toolInventoryText,
     });
     const issueResult = await callJson(
       config.proposer,
@@ -1135,6 +1144,7 @@ async function runRetroImpl(
       sessionDigestsText,
       agentsMdTokens: getFileTokens(draftTree, "AGENTS.md"),
       maxAgentsMdTokens: config.maxAgentsMdTokens,
+      toolInventoryText,
     });
     let proposal: Proposal;
     let draftResult: { raw: string; thinking?: string; durationMs: number; retries: number };
@@ -1287,6 +1297,7 @@ async function runRetroImpl(
         gitHistory: currentHistory.gitHistory,
         decisions: currentHistory.decisions,
         sessionDigestsText,
+        toolInventoryText,
       });
       const reviewResult = await callJson(config.judge, reviewPrompt, (raw) => parseReviewVerdict(raw, draftId), {
         phase: "review",
@@ -1423,6 +1434,7 @@ async function runRetroImpl(
         gitHistory: currentHistory.gitHistory,
         decisions: currentHistory.decisions,
         sessionDigestsText,
+        toolInventoryText,
       });
       const judgeResult = await callJson(config.judge, judgePrompt, parseJudgeVerdict, {
         phase: "judge",

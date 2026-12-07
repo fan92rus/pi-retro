@@ -74,6 +74,14 @@ export interface PiCommandContext {
   modelRegistry?: PiModelRegistry;
   /** Session state; getSessionId feeds per-conversation provider routing (opencode-go). */
   sessionManager?: { getSessionId?(): string | undefined };
+  /** Live tool inventory (pi ExtensionContext.getAllTools) — optional, structural. */
+  getAllTools?: () => Array<{
+    name: string;
+    description?: unknown;
+    promptGuidelines?: unknown;
+    exposure?: string;
+    namespace?: string;
+  }>;
   reload(): Promise<void>;
 }
 
