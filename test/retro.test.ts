@@ -24,7 +24,7 @@ import piRetroExtension, {
 import { createFetchLlmClient, extractJson, type LlmClient, type LlmPrompt, type LlmStreamEvent } from "../extension/llm.ts";
 import { estimateTokens } from "../extension/roi.ts";
 import { createRunLog } from "../extension/run-log.ts";
-import { estimateHistoricalSavings, formatRetroSummary, parseIssues, parseJudgeVerdict, parseProposals, parseReviewVerdict, parseSingleProposal, runRetro, stageSelfProposals, checkpointPathFor, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
+import { estimateHistoricalSavings, formatRetroSummary, parseIssues, parseJudgeVerdict, parseProposals, parseReviewVerdict, parseSingleProposal, runRetro, setBdCreateForTests, stageSelfProposals, checkpointPathFor, loadCheckpoint, saveCheckpoint, type RetroProgress } from "../extension/retro.ts";
 import { ensureSymlink, modelConfigFromRegistry, setupHarnessRepo } from "../extension/setup.ts";
 
 function setupFixture(): {
@@ -1469,6 +1469,7 @@ test("formatRetroSummary states the conclusion and shows judge reasons for adopt
     adopted: [{ id: "a", action: "add", path: "skills/x.md", title: "Add skill", sha: "abc1234", reason: "Recurring friction, cheap on-demand file." }],
     rejected: [{ id: "b", path: "AGENTS.md", title: "Heavy guardrails", reason: longReason, oscillationRisk: "none", decisionSha: "def5678" }],
     skipped: [],
+    codeIssues: [],
   });
   assert.ok(summary.includes("Conclusion: 1 change(s) adopted and committed"));
   assert.ok(summary.includes("1 rejection(s) logged in DECISIONS.md"));
@@ -1488,6 +1489,7 @@ test("formatRetroSummary states the conclusion and shows judge reasons for adopt
     adopted: [],
     rejected: [{ id: "b", path: "AGENTS.md", title: "T", reason: "one-off", oscillationRisk: "none", decisionSha: null }],
     skipped: [],
+    codeIssues: [],
   });
   assert.ok(noneAdopted.includes("Conclusion: no changes adopted — harness unchanged."));
 
@@ -1498,6 +1500,7 @@ test("formatRetroSummary states the conclusion and shows judge reasons for adopt
     adopted: [],
     rejected: [],
     skipped: [],
+    codeIssues: [],
   });
   assert.ok(noProposals.includes("Conclusion: no generalizable friction found"));
 
@@ -1508,6 +1511,7 @@ test("formatRetroSummary states the conclusion and shows judge reasons for adopt
     adopted: [{ id: "a", action: "add", path: "skills/x.md", title: "T", sha: null, reason: "ok" }],
     rejected: [],
     skipped: [],
+    codeIssues: [],
   });
   assert.ok(dryRun.includes("would be adopted (dry-run — nothing committed)"));
 });
@@ -2726,6 +2730,170 @@ test("/retro apply <id> applies a staged self proposal", async () => {
   } finally {
     if (previousStagedDir === undefined) delete process.env.RETRO_STAGED_DIR;
     else process.env.RETRO_STAGED_DIR = previousStagedDir;
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+const codeIssueJson = {
+  kind: "code_issue",
+  id: "ci-1",
+  title: "Parser drops trailing newline",
+  description: "The parser in session sess-abc lost data on files without trailing newline.",
+  evidence: ["session sess-abc: timeout running full suite"],
+  evidenceRefs: ["session sess-abc: timeout running full suite"],
+  targetPath: "src/parser.ts",
+  acceptance: "Files without trailing newline parse identically.",
+  testCommand: "node --test test/parser.test.ts",
+};
+const harnessProposal: TestProposal = {
+  id: "hp-1", action: "add", path: "skills/test/SKILL.md", title: "Test skill",
+  rationale: "Evidence-backed harness proposal.", evidence: ["sess-abc: timeout"],
+  historyCheck: "No prior change.",
+  content: "---\nname: test\ndescription: Test skill\n---\n",
+};
+
+test("code_issue is routed to the summary without draft/review/judge calls", async () => {
+  const fx = setupFixture();
+  try {
+    let draftCalls = 0;
+    let judgeCalls = 0;
+    const llm: LlmClient = {
+      async complete(model, prompt) {
+        if (model.model === "proposer-model-a") {
+          if (prompt.system.includes("Issue Spotter")) {
+            return JSON.stringify([codeIssueJson]);
+          }
+          draftCalls++;
+          return JSON.stringify(harnessProposal);
+        }
+        if (prompt.system.includes("Proposal Reviewer")) {
+          return JSON.stringify({ verdict: "pass", reason: "ok" });
+        }
+        judgeCalls++;
+        return adoptVerdict;
+      },
+    };
+    const result = await runRetro(fx.config, { dryRun: true, llm });
+    assert.equal(result.codeIssues.length, 1);
+    assert.equal(result.codeIssues[0]?.targetPath, "src/parser.ts");
+    assert.equal(result.codeIssues[0]?.bdId, undefined, "no bd filing without fileCodeIssues");
+    assert.equal(draftCalls, 0, "code_issue must not reach the draft stage");
+    assert.equal(judgeCalls, 0, "code_issue must not reach the judge stage");
+    assert.equal(result.proposalsReceived, 0);
+    assert.ok(result.summary.includes("Code issues (harness cannot patch foreign code"));
+    assert.ok(result.summary.includes("src/parser.ts"));
+    assert.ok(result.summary.includes("node --test test/parser.test.ts"));
+    assert.ok(result.summary.includes("session sess-abc"));
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("mixed run: harness proposal adopts while code_issue lands in summary", async () => {
+  const fx = setupFixture();
+  try {
+    const issues = [
+      codeIssueJson,
+      { kind: "harness_patch", id: "hp-1", title: harnessProposal.title, description: harnessProposal.rationale, evidence: harnessProposal.evidence },
+    ];
+    const llm: LlmClient = {
+      async complete(model, prompt) {
+        if (model.model === "proposer-model-a") {
+          if (prompt.system.includes("Issue Spotter")) {
+            return JSON.stringify(issues);
+          }
+          const id = firstJsonId(prompt.user);
+          return JSON.stringify(id === "ci-1" ? { ...harnessProposal, id: "ci-1" } : harnessProposal);
+        }
+        if (prompt.system.includes("Proposal Reviewer")) {
+          return JSON.stringify({ verdict: "pass", reason: "ok" });
+        }
+        return adoptVerdict;
+      },
+    };
+    const result = await runRetro(fx.config, { dryRun: true, llm });
+    assert.equal(result.codeIssues.length, 1);
+    assert.equal(result.adopted.length, 1);
+    assert.equal(result.adopted[0]?.id, "hp-1");
+    assert.ok(result.summary.includes("+ [add] Test skill"));
+    assert.ok(result.summary.includes("[ci-1] Parser drops trailing newline"));
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("fileCodeIssues.files bd leaves via bd create --parent and records bd ids", async () => {
+  const fx = setupFixture();
+  try {
+    const calls: Array<{ argv: string[]; cwd: string }> = [];
+    setBdCreateForTests((argv, cwd) => {
+      calls.push({ argv, cwd });
+      return { status: 0, stdout: JSON.stringify({ id: "bd-fake-1" }), stderr: "" };
+    });
+    try {
+      const llm: LlmClient = {
+        async complete(model, prompt) {
+          if (model.model === "proposer-model-a") {
+            if (prompt.system.includes("Issue Spotter")) {
+              return JSON.stringify([codeIssueJson]);
+            }
+            return JSON.stringify(harnessProposal);
+          }
+          return JSON.stringify({ verdict: "pass", reason: "ok" });
+        },
+      };
+      const result = await runRetro(fx.config, {
+        dryRun: true,
+        llm,
+        fileCodeIssues: { parentEpic: "retro-test-epic", cwd: fx.rootDir },
+      });
+      assert.equal(result.codeIssues.length, 1);
+      assert.equal(result.codeIssues[0]?.bdId, "bd-fake-1");
+      assert.equal(calls.length, 1);
+      assert.deepEqual(calls[0]?.argv.slice(0, 4), ["create", "--parent", "retro-test-epic", "--title"]);
+      const descIndex = calls[0]?.argv.indexOf("--description");
+      const description = descIndex !== undefined && descIndex >= 0 ? calls[0]?.argv[descIndex + 1] ?? "" : "";
+      assert.ok(description.includes("node --test test/parser.test.ts"), "description carries the test command");
+      assert.ok(description.includes("src/parser.ts"), "description carries the target files");
+      assert.equal(calls[0]?.cwd, fx.rootDir);
+      assert.ok(result.summary.includes("[bd bd-fake-1]"), "summary shows the bd id");
+    } finally {
+      setBdCreateForTests(undefined);
+    }
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("bd create failure degrades to summary-only reporting without aborting the run", async () => {
+  const fx = setupFixture();
+  try {
+    setBdCreateForTests(() => ({ status: 1, stdout: "", stderr: "Error: parent issue missing-epic not found" }));
+    try {
+      const llm: LlmClient = {
+        async complete(model, prompt) {
+          if (model.model === "proposer-model-a") {
+            if (prompt.system.includes("Issue Spotter")) {
+              return JSON.stringify([codeIssueJson]);
+            }
+            return JSON.stringify(harnessProposal);
+          }
+          return JSON.stringify({ verdict: "pass", reason: "ok" });
+        },
+      };
+      const result = await runRetro(fx.config, {
+        dryRun: true,
+        llm,
+        fileCodeIssues: { parentEpic: "missing-epic" },
+      });
+      assert.equal(result.codeIssues.length, 1);
+      assert.equal(result.codeIssues[0]?.bdId, undefined, "failed filing leaves bdId unset");
+      assert.ok(!result.summary.includes("[bd"), "no bd id shown when filing failed");
+      assert.ok(result.summary.includes("Parser drops trailing newline"), "issue still reported");
+    } finally {
+      setBdCreateForTests(undefined);
+    }
+  } finally {
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }
 });

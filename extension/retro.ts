@@ -188,6 +188,11 @@ export interface RetroRunOptions {
   llm?: LlmClient;
   /** Optional custom harness runner for the end-of-run benchmark (defaults to real headless `pi` CLI). */
   benchmarkRunner?: HarnessRunner;
+  /**
+   * File spotted code_issues as bd leaves under this epic via `bd create --parent`.
+   * Without it, code issues are only reported in the run summary for the calling agent.
+   */
+  fileCodeIssues?: { parentEpic: string; cwd?: string };
   nowIso?: string;
   authResolver?: PiAuthResolver;
   onProgress?: (progress: RetroProgress) => void;
@@ -269,6 +274,19 @@ export type RetroDiscussionEvent =
     }
   | { type: "skipped"; index: number; total: number; proposal: Proposal; reason: string };
 
+/** A code_issue routed out of the harness loop: the harness cannot patch foreign code. */
+export interface FiledIssue {
+  id: string;
+  title: string;
+  description: string;
+  evidence: string[];
+  targetPath: string;
+  acceptance: string;
+  testCommand: string;
+  /** bd issue id when the issue was filed into a bd database, undefined when only reported. */
+  bdId?: string;
+}
+
 export interface RetroRunResult {
   dryRun: boolean;
   sessionsScanned: number;
@@ -276,6 +294,8 @@ export interface RetroRunResult {
   adopted: AdoptedOutcome[];
   rejected: RejectedOutcome[];
   skipped: SkippedOutcome[];
+  /** code_issue problems found but not fixable by harness edits — hand them to the calling agent. */
+  codeIssues: FiledIssue[];
   summary: string;
 }
 
@@ -303,6 +323,82 @@ function issuePreviewLines(issues: RetroIssue[]): string[] {
   return lines;
 }
 
+function filedIssueFromIssue(issue: RetroIssue): FiledIssue {
+  return {
+    id: issue.id,
+    title: issue.title,
+    description: issue.description,
+    evidence: issue.evidence,
+    targetPath: issue.targetPath ?? "",
+    acceptance: issue.acceptance ?? "",
+    testCommand: issue.testCommand ?? "",
+  };
+}
+
+/**
+ * File each code_issue as a bd leaf under `parentEpic` via `bd create --parent`.
+ * Returns the issue with its bd id. bd is spawned in `cwd`; a missing bd binary
+ * or failed create is returned per-issue instead of aborting the run.
+ */
+export type BdCreateFn = (argv: string[], cwd: string) => { status: number; stdout: string; stderr: string };
+
+let bdCreateOverride: BdCreateFn | undefined;
+/** Test hook: replace the real `bd` spawn. Pass undefined to restore the default. */
+export function setBdCreateForTests(fn?: BdCreateFn): void {
+  bdCreateOverride = fn;
+}
+
+async function fileCodeIssuesWithBd(
+  issues: FiledIssue[],
+  parentEpic: string,
+  cwd: string,
+): Promise<FiledIssue[]> {
+  const results: FiledIssue[] = [];
+  for (const issue of issues) {
+    const description = [
+      `Files: ${issue.targetPath}`,
+      `Acceptance: ${issue.acceptance}`,
+      `Test command: ${issue.testCommand}`,
+      issue.description ? `\n${issue.description}` : "",
+      issue.evidence.length > 0 ? `\nEvidence:\n${issue.evidence.map((e) => `- ${e}`).join("\n")}` : "",
+      "\nFiled automatically by pi-retro (code_issue from session friction).",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    try {
+      let created: string;
+      if (bdCreateOverride) {
+        const result = bdCreateOverride(
+          ["create", "--parent", parentEpic, "--title", issue.title, "--description", description, "--json"],
+          cwd,
+        );
+        if (result.status !== 0) {
+          throw new Error(result.stderr.trim() || `bd create exited ${result.status}`);
+        }
+        created = (JSON.parse(result.stdout) as { id?: string }).id ?? "";
+      } else {
+        const { spawnSync } = await import("node:child_process");
+        // --json gives a stable "id" field; plain stdout embeds the id in prose.
+        const result = spawnSync(
+          "bd",
+          ["create", "--parent", parentEpic, "--title", issue.title, "--description", description, "--json"],
+          { cwd, encoding: "utf8", timeout: 30_000, shell: process.platform === "win32" },
+        );
+        if (result.status !== 0) {
+          throw new Error(result.stderr?.trim() || `bd create exited ${result.status}`);
+        }
+        created = (JSON.parse(result.stdout ?? "{}") as { id?: string }).id ?? "";
+      }
+      results.push({ ...issue, bdId: created || undefined });
+    } catch (err) {
+      // Leave bdId unset — the summary still surfaces the issue to the agent.
+      void err;
+      results.push(issue);
+    }
+  }
+  return results;
+}
+
 export function formatRetroSummary(result: Omit<RetroRunResult, "summary">): string {
   const header = result.dryRun ? "pi-retro (dry-run)" : "pi-retro";
   if (result.sessionsScanned === 0) {
@@ -314,7 +410,21 @@ export function formatRetroSummary(result: Omit<RetroRunResult, "summary">): str
   ];
 
   let conclusion: string;
-  if (result.proposalsReceived === 0) {
+  if (result.codeIssues.length > 0) {
+    lines.push("Code issues (harness cannot patch foreign code — fix or file tasks yourself):");
+    for (const issue of result.codeIssues) {
+      const where = issue.bdId ? ` [bd ${issue.bdId}]` : "";
+      lines.push(`  # [${issue.id}] ${issue.title}${where}`);
+      lines.push(`    files: ${issue.targetPath}`);
+      lines.push(`    acceptance: ${issue.acceptance}`);
+      lines.push(`    test: ${issue.testCommand}`);
+      for (const ev of issue.evidence.slice(0, 3)) {
+        lines.push(`    evidence: ${truncateReason(ev, 200)}`);
+      }
+    }
+  }
+
+  if (result.proposalsReceived === 0 && result.codeIssues.length === 0) {
     conclusion = "Conclusion: no generalizable friction found — harness unchanged.";
   } else if (result.adopted.length > 0) {
     conclusion = result.dryRun
@@ -456,6 +566,7 @@ async function runRetroImpl(
       adopted: [],
       rejected: [],
       skipped: [],
+      codeIssues: [],
     };
     return { ...base, summary: formatRetroSummary(base) };
   }
@@ -642,6 +753,7 @@ async function runRetroImpl(
   let adopted: AdoptedOutcome[];
   let rejected: RejectedOutcome[];
   let skipped: SkippedOutcome[];
+  let codeIssues: FiledIssue[];
   let completedBefore: number;
   let issueMeta: { raw: string; thinking?: string; durationMs: number; retries: number } | undefined;
 
@@ -660,6 +772,7 @@ async function runRetroImpl(
         adopted,
         rejected,
         skipped,
+        codeIssues,
       });
     }
   };
@@ -674,6 +787,7 @@ async function runRetroImpl(
     adopted = checkpoint.adopted;
     rejected = checkpoint.rejected;
     skipped = checkpoint.skipped;
+    codeIssues = checkpoint.codeIssues ?? [];
     completedBefore = totalProposals - issues.length;
   } else {
     throwIfAborted();
@@ -699,6 +813,27 @@ async function runRetroImpl(
       },
     );
     issues = issueResult.value;
+    // code_issue problems target foreign code the harness cannot patch: route them
+    // out of the draft loop entirely (no draft/review/judge calls wasted) and file
+    // them per options.fileCodeIssues instead.
+    const harnessIssues: RetroIssue[] = [];
+    const spottedCodeIssues: RetroIssue[] = [];
+    for (const issue of issues) {
+      if (issue.kind === "code_issue") {
+        spottedCodeIssues.push(issue);
+      } else {
+        harnessIssues.push(issue);
+      }
+    }
+    codeIssues = spottedCodeIssues.map(filedIssueFromIssue);
+    if (options.fileCodeIssues?.parentEpic && codeIssues.length > 0) {
+      codeIssues = await fileCodeIssuesWithBd(
+        codeIssues,
+        options.fileCodeIssues.parentEpic,
+        options.fileCodeIssues.cwd ?? process.cwd(),
+      );
+    }
+    issues = harnessIssues;
     issueMeta = {
       raw: issueResult.raw,
       thinking: issueResult.thinking,
@@ -1389,6 +1524,7 @@ async function runRetroImpl(
     adopted,
     rejected,
     skipped,
+    codeIssues,
   };
   runLog.verdicts = rejected;
   runLog.skipReasons = skipped.map((item) => item.reason);

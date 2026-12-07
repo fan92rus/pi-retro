@@ -51,6 +51,8 @@ export interface RetroCheckpoint {
   adopted: AdoptedOutcome[];
   rejected: RejectedOutcome[];
   skipped: SkippedOutcome[];
+  /** Optional only for checkpoints written before code_issue routing existed. */
+  codeIssues?: import("./retro.ts").FiledIssue[];
 }
 
 export function checkpointPathFor(stateFile: string): string {
