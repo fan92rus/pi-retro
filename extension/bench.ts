@@ -4,8 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  DEFAULT_BENCHMARK_PI_COMMAND,
   DEFAULT_BENCHMARK_TIMEOUT_MS,
+  defaultAgentDir,
+  defaultPiCommand,
+  expandHome,
   type ModelConfig,
 } from "./config.ts";
 import { ensureGitRepo, runGit } from "./git.ts";
@@ -554,7 +556,15 @@ function buildSingleJudgePrompt(
   return { system, user };
 }
 
-const AGENT_AUTH_FILES = ["auth.json", "models.json"] as const;
+const AGENT_AUTH_FILES = [
+  "auth.json",
+  "models.json",
+  "config.yml",
+  "models.yml",
+  "agent.db",
+  "agent.db-wal",
+  "agent.db-shm",
+] as const;
 
 /**
  * settings.json is sanitized, not copied: the user's file lists 20+ extension packages
@@ -590,9 +600,7 @@ export function materializeHarnessAgentDir(
 ): string {
   const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-retro-bench-agent-"));
   const resolvedSource =
-    sourceAgentDir ??
-    process.env.PI_CODING_AGENT_DIR ??
-    path.join(os.homedir(), ".pi", "agent");
+    sourceAgentDir ?? path.resolve(expandHome(defaultAgentDir()));
 
   for (const filename of AGENT_AUTH_FILES) {
     const src = path.join(resolvedSource, filename);
@@ -692,7 +700,7 @@ function execPiAsync(
  * materialized from the harness tree.
  */
 export function createPiCliRunner(options: PiCliRunnerOptions = {}): HarnessRunner {
-  const piCommand = options.piCommand ?? DEFAULT_BENCHMARK_PI_COMMAND;
+  const piCommand = options.piCommand ?? defaultPiCommand();
   const timeoutMs = options.timeoutMs ?? DEFAULT_BENCHMARK_TIMEOUT_MS;
 
   return {
