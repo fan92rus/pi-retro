@@ -353,10 +353,10 @@ export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
   }
 
   // Enforcement signals: duplicate rejections mean an existing rule is being violated.
-  // Default: file into the pi-retro repo's bd (owner decision: duplicates must reach
-  // the agent as tasks, not vanish). Empty bdParentEpic disables filing.
+  // Default: summary-only handoff ("первично всё в summary"). bd filing is opt-in —
+  // set enforcement.bdParentEpic to a real bd epic to file tickets. Empty = disabled.
   let enforcement: EnforcementConfig = {
-    bdParentEpic: "pi-retro-enforcement",
+    bdParentEpic: "",
     bdCwd: "",
   };
   if (raw.enforcement !== undefined) {

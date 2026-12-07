@@ -65,7 +65,7 @@ You can override the config file path with the `PI_RETRO_CONFIG` environment var
 
 | Field | Required | Default | Description |
 |---|---|---|---|
-| `bdParentEpic` | No | `"pi-retro-enforcement"` | bd parent epic for enforcement-signal tickets. Empty string disables bd filing (signals are summary-only). The epic must exist in the target bd database — create it once with `bd create "pi-retro-enforcement" --description "..."`. |
+| `bdParentEpic` | No | `""` (disabled) | bd parent epic for enforcement-signal tickets. Default is empty: signals are **summary-only**. Set it to a real bd epic (created once with `bd create "..." --description "..."`) to file duplicate-rejection friction as bd tickets. |
 | `bdCwd` | No | *(current directory)* | Working directory for `bd create` (selects which project's `.beads` database receives the tickets). Point it at a stable repo, e.g. the pi-retro checkout, so tickets do not scatter across unrelated project databases. |
 
 Note: unlike the rest of a dry-run, enforcement-signal bd filing happens in dry-run mode too — a duplicate rejection is real friction regardless of whether harness changes are committed. Signals rejected by a failed `bd create` are still reported in the summary marked `[bd: not filed]`.
