@@ -217,6 +217,8 @@ test("exact content hash deduplicates before reviewer and judge", async () => {
     assert.match(result.skipped[0]!.reason, /Exact content hash already exists/);
     assert.equal(reviewCalls, 0, "exact duplicate reached reviewer");
     assert.equal(result.adopted.length, 0);
+    assert.equal(result.enforcementSignals.length, 1, "exact duplicate is an enforcement signal");
+    assert.equal(result.enforcementSignals[0]?.source, "exact-duplicate");
   } finally {
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }
@@ -238,6 +240,8 @@ test("reviewer reject blocks the proposal before the judge", async () => {
     assert.equal(result.adopted.length, 0);
     assert.equal(result.rejected.length, 1);
     assert.ok(result.rejected[0]?.reason.startsWith("Reviewer:"), result.rejected[0]?.reason);
+    assert.equal(result.enforcementSignals.length, 1, "reviewer duplicate-reject is an enforcement signal");
+    assert.equal(result.enforcementSignals[0]?.source, "judge-rejected");
   } finally {
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }
@@ -1470,6 +1474,7 @@ test("formatRetroSummary states the conclusion and shows judge reasons for adopt
     rejected: [{ id: "b", path: "AGENTS.md", title: "Heavy guardrails", reason: longReason, oscillationRisk: "none", decisionSha: "def5678" }],
     skipped: [],
     codeIssues: [],
+    enforcementSignals: [],
   });
   assert.ok(summary.includes("Conclusion: 1 change(s) adopted and committed"));
   assert.ok(summary.includes("1 rejection(s) logged in DECISIONS.md"));
@@ -1490,6 +1495,7 @@ test("formatRetroSummary states the conclusion and shows judge reasons for adopt
     rejected: [{ id: "b", path: "AGENTS.md", title: "T", reason: "one-off", oscillationRisk: "none", decisionSha: null }],
     skipped: [],
     codeIssues: [],
+    enforcementSignals: [],
   });
   assert.ok(noneAdopted.includes("Conclusion: no changes adopted — harness unchanged."));
 
@@ -1501,6 +1507,7 @@ test("formatRetroSummary states the conclusion and shows judge reasons for adopt
     rejected: [],
     skipped: [],
     codeIssues: [],
+    enforcementSignals: [],
   });
   assert.ok(noProposals.includes("Conclusion: no generalizable friction found"));
 
@@ -1512,6 +1519,7 @@ test("formatRetroSummary states the conclusion and shows judge reasons for adopt
     rejected: [],
     skipped: [],
     codeIssues: [],
+    enforcementSignals: [],
   });
   assert.ok(dryRun.includes("would be adopted (dry-run — nothing committed)"));
 });
@@ -2893,6 +2901,262 @@ test("bd create failure degrades to summary-only reporting without aborting the 
     } finally {
       setBdCreateForTests(undefined);
     }
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("judge duplicate-rejection becomes an enforcement signal in the summary", async () => {
+  const fx = setupFixture();
+  try {
+    const llm: LlmClient = {
+      async complete(model, prompt) {
+        if (model.model === "proposer-model-a") {
+          if (prompt.system.includes("Issue Spotter")) {
+            return JSON.stringify([
+              { kind: "harness_patch", id: "hp-1", title: harnessProposal.title, description: harnessProposal.rationale, evidence: harnessProposal.evidence },
+            ]);
+          }
+          return JSON.stringify(harnessProposal);
+        }
+        if (prompt.system.includes("Proposal Reviewer")) {
+          return JSON.stringify({ verdict: "pass", reason: "ok" });
+        }
+        return JSON.stringify({
+          verdict: "reject",
+          reason: "Mostly duplicates the always-on AGENTS.md section 9 search rules (ALREADY COVERED).",
+          oscillationRisk: "low",
+        });
+      },
+    };
+    const result = await runRetro(fx.config, { dryRun: true, llm });
+    assert.equal(result.rejected.length, 1);
+    assert.equal(result.enforcementSignals.length, 1, "duplicate reason becomes an enforcement signal");
+    assert.equal(result.enforcementSignals[0]?.source, "judge-rejected");
+    assert.equal(result.enforcementSignals[0]?.content, harnessProposal.content, "full proposal content preserved");
+    assert.ok(result.summary.includes("Enforcement signals"), "summary has the enforcement section");
+    assert.ok(result.summary.includes("[judge-rejected] Test skill"));
+    assert.ok(
+      result.summary.includes("existing rules are being violated"),
+      "conclusion names the enforcement problem",
+    );
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("non-duplicate judge rejections do NOT create enforcement signals", async () => {
+  const fx = setupFixture();
+  try {
+    const llm: LlmClient = {
+      async complete(model, prompt) {
+        if (model.model === "proposer-model-a") {
+          if (prompt.system.includes("Issue Spotter")) {
+            return JSON.stringify([
+              { kind: "harness_patch", id: "hp-1", title: harnessProposal.title, description: harnessProposal.rationale, evidence: harnessProposal.evidence },
+            ]);
+          }
+          return JSON.stringify(harnessProposal);
+        }
+        if (prompt.system.includes("Proposal Reviewer")) {
+          return JSON.stringify({ verdict: "pass", reason: "ok" });
+        }
+        return JSON.stringify({
+          verdict: "reject",
+          reason: "Evidence is a single session; recurrence across sessions is not shown.",
+          oscillationRisk: "none",
+        });
+      },
+    };
+    const result = await runRetro(fx.config, { dryRun: true, llm });
+    assert.equal(result.rejected.length, 1);
+    assert.equal(result.enforcementSignals.length, 0, "single-evidence rejection is not enforcement");
+    assert.ok(!result.summary.includes("Enforcement signals"));
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("enforcementBd files duplicate signals via bd create with full proposal content", async () => {
+  const fx = setupFixture();
+  try {
+    const calls: Array<{ argv: string[]; cwd: string }> = [];
+    setBdCreateForTests((argv, cwd) => {
+      calls.push({ argv, cwd });
+      return { status: 0, stdout: JSON.stringify({ id: "enf-1" }), stderr: "" };
+    });
+    try {
+      const llm: LlmClient = {
+        async complete(model, prompt) {
+          if (model.model === "proposer-model-a") {
+            if (prompt.system.includes("Issue Spotter")) {
+              return JSON.stringify([
+                { kind: "harness_patch", id: "hp-1", title: harnessProposal.title, description: harnessProposal.rationale, evidence: harnessProposal.evidence },
+              ]);
+            }
+            return JSON.stringify(harnessProposal);
+          }
+          if (prompt.system.includes("Proposal Reviewer")) {
+            return JSON.stringify({ verdict: "pass", reason: "ok" });
+          }
+          return JSON.stringify({
+            verdict: "reject",
+            reason: "Duplicates the existing AGENTS.md section 9 search rule.",
+            oscillationRisk: "low",
+          });
+        },
+      };
+      const result = await runRetro(fx.config, {
+        dryRun: true,
+        llm,
+        enforcementBd: { parentEpic: "enf-epic", cwd: fx.rootDir },
+      });
+      assert.equal(result.enforcementSignals.length, 1);
+      assert.equal(result.enforcementSignals[0]?.bdId, "enf-1");
+      assert.equal(calls.length, 1);
+      assert.deepEqual(calls[0]?.argv.slice(0, 4), ["create", "--parent", "enf-epic", "--title"]);
+      const titleIndex = calls[0]?.argv.indexOf("--title");
+      assert.ok((calls[0]?.argv[titleIndex! + 1] ?? "").startsWith("Enforcement: "), "bd title prefixed with Enforcement:");
+      const descIndex = calls[0]?.argv.indexOf("--description");
+      const description = descIndex !== undefined && descIndex >= 0 ? calls[0]?.argv[descIndex + 1] ?? "" : "";
+      assert.ok(description.includes("Duplicates the existing AGENTS.md"), "description carries the judge reason");
+      assert.ok(description.includes("Evidence-backed harness proposal"), "description carries the rationale");
+      assert.ok(description.includes("name: test"), "description carries the full proposed content");
+      assert.ok(result.summary.includes("[bd enf-1]"), "summary shows the filed bd id");
+    } finally {
+      setBdCreateForTests(undefined);
+    }
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("enforcement bd filing failure degrades to summary-only", async () => {
+  const fx = setupFixture();
+  try {
+    setBdCreateForTests(() => ({ status: 1, stdout: "", stderr: "Error: parent issue missing not found" }));
+    try {
+      const llm: LlmClient = {
+        async complete(model, prompt) {
+          if (model.model === "proposer-model-a") {
+            if (prompt.system.includes("Issue Spotter")) {
+              return JSON.stringify([
+                { kind: "harness_patch", id: "hp-1", title: harnessProposal.title, description: harnessProposal.rationale, evidence: harnessProposal.evidence },
+              ]);
+            }
+            return JSON.stringify(harnessProposal);
+          }
+          if (prompt.system.includes("Proposal Reviewer")) {
+            return JSON.stringify({ verdict: "pass", reason: "ok" });
+          }
+          return JSON.stringify({
+            verdict: "reject",
+            reason: "Duplicate of existing rule (ALREADY COVERED).",
+            oscillationRisk: "low",
+          });
+        },
+      };
+      const result = await runRetro(fx.config, {
+        dryRun: true,
+        llm,
+        enforcementBd: { parentEpic: "missing" },
+      });
+      assert.equal(result.enforcementSignals.length, 1, "signal survives bd failure");
+      assert.equal(result.enforcementSignals[0]?.bdId, undefined);
+      assert.ok(result.summary.includes("[judge-rejected] Test skill"), "signal still reported");
+      assert.ok(result.summary.includes("[bd: not filed]"), "failed filing is explicitly marked");
+      assert.ok(!result.summary.includes("[bd "), "no bd id when filing failed");
+    } finally {
+      setBdCreateForTests(undefined);
+    }
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("isEnforcementReason classifier: affirmative duplicates in, negations and incidental mentions out", async () => {
+  const { isEnforcementReason } = await import("../extension/retro.ts");
+  const trueCases = [
+    "Mostly duplicates the always-on AGENTS.md section 9 search rules (ALREADY COVERED).",
+    "Exact content hash already exists in AGENTS.md.",
+    "Embedding duplicate (0.912) of skills/wait/SKILL.md.",
+    "The rationale is a paraphrase-duplication of an existing skill; nothing new.",
+    "This duplicates an existing rule for command timeouts.",
+    "Duplicates AGENTS.md §3.4's recall-first rule.",
+  ];
+  const falseCases = [
+    "Not a duplicate of anything in the harness: this rule genuinely does not exist yet.",
+    "The session shows duplicate file writes caused by a missing idempotency rule.",
+    "The proposed content has duplicate lines (copy/paste), reject as sloppy.",
+    "This is a non-duplicate rule change with no supporting recurrence.",
+    "The change tries to de-duplicate existing guidance, but loses a required trigger.",
+    "Model duplicated effort across turns; that is a session artifact.",
+    "Exceeds maxAgentsMdTokens budget (~12000 > 10000 est. tokens).",
+    "Evidence is a single session; recurrence across sessions is not shown.",
+  ];
+  for (const reason of trueCases) {
+    assert.ok(isEnforcementReason(reason), `should classify as enforcement: ${reason}`);
+  }
+  for (const reason of falseCases) {
+    assert.ok(!isEnforcementReason(reason), `should NOT classify as enforcement: ${reason}`);
+  }
+});
+
+test("enforcement signals survive abort + checkpoint resume", async () => {
+  const fx = setupFixture();
+  try {
+    const controller = new AbortController();
+    let judgeCalls = 0;
+    const rejectReason = "Mostly duplicates the always-on AGENTS.md section 9 search rules (ALREADY COVERED).";
+    const abortingLlm: LlmClient = {
+      async complete(model, prompt) {
+        if (model.model === "proposer-model-a") {
+          if (prompt.system.includes("Issue Spotter")) {
+            return JSON.stringify(checkpointIssues);
+          }
+          return JSON.stringify(checkpointProposalList.find((p) => p.id === firstJsonId(prompt.user)));
+        }
+        if (prompt.system.includes("Proposal Reviewer")) {
+          return JSON.stringify({ verdict: "pass", reason: "ok" });
+        }
+        judgeCalls++;
+        if (judgeCalls === 2) {
+          controller.abort();
+        }
+        return JSON.stringify({ verdict: "reject", reason: rejectReason, oscillationRisk: "low" });
+      },
+    };
+    await assert.rejects(() => runRetro(fx.config, { llm: abortingLlm, signal: controller.signal }));
+
+    // Signal from the pre-abort judge-reject is persisted in the checkpoint.
+    const cp = loadCheckpoint(fx.config.stateFile);
+    assert.ok(cp);
+    assert.equal(cp.enforcementSignals?.length, 1);
+    assert.equal(cp.enforcementSignals?.[0]?.source, "judge-rejected");
+
+    const resumeLlm: LlmClient = {
+      async complete(model, prompt) {
+        if (model.model === "proposer-model-a") {
+          if (prompt.system.includes("Issue Spotter")) {
+            throw new Error("issue spotter must not run on resume");
+          }
+          return JSON.stringify(checkpointProposalList.find((p) => p.id === firstJsonId(prompt.user)));
+        }
+        if (prompt.system.includes("Proposal Reviewer")) {
+          return JSON.stringify({ verdict: "pass", reason: "ok" });
+        }
+        return JSON.stringify({ verdict: "reject", reason: rejectReason, oscillationRisk: "low" });
+      },
+    };
+    // Resume must be non-dry: checkpoints load only outside dry-run.
+    const result = await runRetro(fx.config, { llm: resumeLlm });
+    assert.equal(
+      result.enforcementSignals.length,
+      2,
+      "resumed run restores the pre-abort signal and adds the post-resume one",
+    );
+    assert.ok(result.enforcementSignals.every((s) => s.source === "judge-rejected"));
+    assert.ok(result.summary.includes("Enforcement signals"));
   } finally {
     fs.rmSync(fx.rootDir, { recursive: true, force: true });
   }

@@ -59,6 +59,16 @@ You can override the config file path with the `PI_RETRO_CONFIG` environment var
 | `maxAgentsMdTokens` | No | `400` | Always-on token budget cap for `AGENTS.md` (`>= 50`, estimated at ~4 chars/token). Proposals that grow `AGENTS.md` beyond this cap are blocked unless they prune or move details to on-demand `skills/`. |
 | `maxHistoryCheckSessions` | No | `10` | Max number of recent sessions scanned per proposal to estimate past friction tokens that could have been saved (`0`–`50`; `0` disables). |
 | `benchmark` | No | *(see below)* | Settings for the end-of-run real headless `pi` batch A/B benchmark gate and counterfactual friction eval auto-capture. |
+| `enforcement` | No | *(see below)* | Settings for enforcement-signal tickets: judge/skip duplicate rejections become bd tasks because "the rule already exists" means the rule is being violated. |
+
+### Enforcement Config Fields (`enforcement`)
+
+| Field | Required | Default | Description |
+|---|---|---|---|
+| `bdParentEpic` | No | `"pi-retro-enforcement"` | bd parent epic for enforcement-signal tickets. Empty string disables bd filing (signals are summary-only). The epic must exist in the target bd database — create it once with `bd create "pi-retro-enforcement" --description "..."`. |
+| `bdCwd` | No | *(current directory)* | Working directory for `bd create` (selects which project's `.beads` database receives the tickets). Point it at a stable repo, e.g. the pi-retro checkout, so tickets do not scatter across unrelated project databases. |
+
+Note: unlike the rest of a dry-run, enforcement-signal bd filing happens in dry-run mode too — a duplicate rejection is real friction regardless of whether harness changes are committed. Signals rejected by a failed `bd create` are still reported in the summary marked `[bd: not filed]`.
 
 ### Benchmark Config Fields (`benchmark`)
 

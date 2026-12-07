@@ -32,6 +32,13 @@ export interface BenchmarkConfig {
   model?: ModelConfig;
 }
 
+export interface EnforcementConfig {
+  /** bd parent epic for enforcement-signal tickets; empty = summary-only (no filing). */
+  bdParentEpic: string;
+  /** cwd for bd create (the bd database to file into); empty = process cwd. */
+  bdCwd: string;
+}
+
 export interface RetroConfig {
   harnessRepo: string;
   sessionsDir: string;
@@ -48,6 +55,7 @@ export interface RetroConfig {
   dedupHigh: number;
   consolidateLow: number;
   benchmark: BenchmarkConfig;
+  enforcement: EnforcementConfig;
 }
 
 /** One completed /retro: what it cost and the friction it saw in the sessions it scanned. */
@@ -344,6 +352,31 @@ export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
     }
   }
 
+  // Enforcement signals: duplicate rejections mean an existing rule is being violated.
+  // Default: file into the pi-retro repo's bd (owner decision: duplicates must reach
+  // the agent as tasks, not vanish). Empty bdParentEpic disables filing.
+  let enforcement: EnforcementConfig = {
+    bdParentEpic: "pi-retro-enforcement",
+    bdCwd: "",
+  };
+  if (raw.enforcement !== undefined) {
+    if (!isRecord(raw.enforcement)) {
+      throw new Error("Invalid config.enforcement: expected an object.");
+    }
+    if (raw.enforcement.bdParentEpic !== undefined) {
+      if (typeof raw.enforcement.bdParentEpic !== "string") {
+        throw new Error("Invalid config.enforcement.bdParentEpic: expected a string.");
+      }
+      enforcement.bdParentEpic = raw.enforcement.bdParentEpic.trim();
+    }
+    if (raw.enforcement.bdCwd !== undefined) {
+      if (typeof raw.enforcement.bdCwd !== "string") {
+        throw new Error("Invalid config.enforcement.bdCwd: expected a string.");
+      }
+      enforcement.bdCwd = raw.enforcement.bdCwd.trim();
+    }
+  }
+
   return {
     harnessRepo: path.resolve(expandHome(harnessRepo)),
     sessionsDir: path.resolve(expandHome(raw.sessionsDir.trim())),
@@ -360,6 +393,10 @@ export function validateConfig(raw: unknown, configPath?: string): RetroConfig {
     dedupHigh: loadCalibrationThreshold("dedupHigh", 0.61),
     consolidateLow: loadCalibrationThreshold("consolidateLow", 0.474),
     benchmark,
+    enforcement: {
+      bdParentEpic: enforcement.bdParentEpic,
+      bdCwd: enforcement.bdCwd ? path.resolve(expandHome(enforcement.bdCwd)) : "",
+    },
   };
 }
 

@@ -193,6 +193,12 @@ export interface RetroRunOptions {
    * Without it, code issues are only reported in the run summary for the calling agent.
    */
   fileCodeIssues?: { parentEpic: string; cwd?: string };
+  /**
+   * File enforcement signals (duplicate rejections) as bd leaves under this epic.
+   * A duplicate means the existing rule is not being followed — the signal must not
+   * be lost between sessions. Fail-soft per signal; summary always reports them.
+   */
+  enforcementBd?: { parentEpic: string; cwd?: string };
   nowIso?: string;
   authResolver?: PiAuthResolver;
   onProgress?: (progress: RetroProgress) => void;
@@ -287,6 +293,75 @@ export interface FiledIssue {
   bdId?: string;
 }
 
+/** A duplicate/rejected proposal whose friction is real despite the rule already existing. */
+export interface EnforcementSignal {
+  /** Proposal id that was rejected/skipped as a duplicate. */
+  id: string;
+  title: string;
+  /** Which outcome produced the signal (judge-rejected / exact-duplicate / embedding-duplicate). */
+  source: "judge-rejected" | "exact-duplicate" | "embedding-duplicate";
+  /** Full judge/skip reason — often names the existing rule location (e.g. AGENTS.md section). */
+  reason: string;
+  /** The duplicate proposal's rationale: what the friction is and how the rule fails. */
+  rationale: string;
+  /** Full proposed content — reusable when strengthening enforcement of the existing rule. */
+  content: string | null;
+  /** Path the proposal targeted (often the skill/AGENTS.md section to enforce). */
+  path: string;
+  /** bd issue id when the signal was filed into a bd database, undefined when only reported. */
+  bdId?: string;
+}
+
+/**
+ * Duplicate-rejection reasons mean "the rule exists but the friction still happens" —
+ * an enforcement problem, not a no-problem. Deterministic patterns only; anything else
+ * (budget, judge failure, oscillation) is NOT an enforcement signal.
+ *
+ * Negation/incidental guards run first: "not a duplicate", "de-duplicate" and
+ * "duplicate file writes" mention duplication but do NOT claim the proposal
+ * duplicates an existing rule.
+ */
+const ENFORCEMENT_NEGATION_PATTERNS = [
+  /\b(?:not|non|no)\b[^.]{0,20}duplicat/i,
+  /\bde-?duplicat/i,
+  /\bno paraphrase\b/i,
+  /duplicate (?:file )?writes?/i,
+  /duplicated effort/i,
+];
+
+const ENFORCEMENT_REASON_PATTERNS = [
+  /\balready (?:covered|exists)\b/i,
+  /\bembedding duplicate\b/i,
+  /\bexact content hash\b/i,
+  /\bparaphrase(?:-duplication)?\b/i,
+  /\bduplicates?\s+(?:the|an?|existing|current|already)\b/i,
+  /\bduplicates?\s+[A-Za-z0-9_./ \u00a7-]{0,40}\b(?:rule|section|skill|AGENTS\.md|DECISIONS\.md)\b/i,
+  /\bmostly duplicates?\b/i,
+];
+
+export function isEnforcementReason(reason: string): boolean {
+  if (ENFORCEMENT_NEGATION_PATTERNS.some((re) => re.test(reason))) {
+    return false;
+  }
+  return ENFORCEMENT_REASON_PATTERNS.some((re) => re.test(reason));
+}
+
+function enforcementSignalFromProposal(
+  proposal: { id: string; title: string; rationale?: string; content?: string | null; path?: string },
+  source: EnforcementSignal["source"],
+  reason: string,
+): EnforcementSignal {
+  return {
+    id: proposal.id,
+    title: proposal.title,
+    source,
+    reason,
+    rationale: proposal.rationale ?? "",
+    content: proposal.content ?? null,
+    path: proposal.path ?? "",
+  };
+}
+
 export interface RetroRunResult {
   dryRun: boolean;
   sessionsScanned: number;
@@ -296,6 +371,11 @@ export interface RetroRunResult {
   skipped: SkippedOutcome[];
   /** code_issue problems found but not fixable by harness edits — hand them to the calling agent. */
   codeIssues: FiledIssue[];
+  /**
+   * Duplicate-rejected/skipped proposals: the friction is real but a rule already exists —
+   * the problem is enforcement, and the signal must reach the calling agent (and bd).
+   */
+  enforcementSignals: EnforcementSignal[];
   summary: string;
 }
 
@@ -401,6 +481,61 @@ async function fileCodeIssuesWithBd(
   return results;
 }
 
+/**
+ * File each enforcement signal as a bd leaf under `parentEpic`. Same spawn contract as
+ * fileCodeIssuesWithBd: no shell (Windows cmd re-splits quoted args), 30s timeout,
+ * fail-soft (bdId unset, signal still rendered in the summary).
+ */
+async function fileEnforcementSignalsWithBd(
+  signals: EnforcementSignal[],
+  parentEpic: string,
+  cwd: string,
+): Promise<EnforcementSignal[]> {
+  const results: EnforcementSignal[] = [];
+  for (const signal of signals) {
+    const description = [
+      `Rule exists but is violated: ${signal.reason}`,
+      `Target path: ${signal.path}`,
+      signal.rationale ? `\nProposal rationale:\n${signal.rationale}` : "",
+      signal.content ? `\nProposed content (reusable for enforcement strengthening):\n${signal.content}` : "",
+      "\nFiled automatically by pi-retro (enforcement signal: duplicate rejection means the existing rule is not being followed).",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    const title = `Enforcement: ${signal.title}`;
+    try {
+      let created: string;
+      if (bdCreateOverride) {
+        const result = bdCreateOverride(
+          ["create", "--parent", parentEpic, "--title", title, "--description", description, "--json"],
+          cwd,
+        );
+        if (result.status !== 0) {
+          throw new Error(result.stderr.trim() || `bd create exited ${result.status}`);
+        }
+        created = (JSON.parse(result.stdout) as { id?: string }).id ?? "";
+      } else {
+        const { spawnSync } = await import("node:child_process");
+        const result = spawnSync(
+          "bd",
+          ["create", "--parent", parentEpic, "--title", title, "--description", description, "--json"],
+          { cwd, encoding: "utf8", timeout: 30_000 },
+        );
+        if (result.status !== 0) {
+          throw new Error(result.stderr?.trim() || `bd create exited ${result.status}`);
+        }
+        created = (JSON.parse(result.stdout ?? "{}") as { id?: string }).id ?? "";
+      }
+      results.push({ ...signal, bdId: created || undefined });
+    } catch (err) {
+      // Leave bdId unset — the summary still surfaces the signal to the agent.
+      void err;
+      results.push(signal);
+    }
+  }
+  return results;
+}
+
 export function formatRetroSummary(result: Omit<RetroRunResult, "summary">): string {
   const header = result.dryRun ? "pi-retro (dry-run)" : "pi-retro";
   if (result.sessionsScanned === 0) {
@@ -426,12 +561,33 @@ export function formatRetroSummary(result: Omit<RetroRunResult, "summary">): str
     }
   }
 
-  if (result.proposalsReceived === 0 && result.codeIssues.length === 0) {
+  if (result.enforcementSignals.length > 0) {
+    lines.push(
+      "Enforcement signals (duplicate rejections — the rule exists but friction still happens; check/enforce):",
+    );
+    let filedCount = 0;
+    for (const signal of result.enforcementSignals) {
+      const where = signal.bdId ? ` [bd ${signal.bdId}]` : " [bd: not filed]";
+      if (signal.bdId) filedCount++;
+      lines.push(`  ! [${signal.source}] ${signal.title}${where}`);
+      lines.push(`    target: ${signal.path}`);
+      lines.push(`    reason: ${truncateReason(signal.reason, 240)}`);
+    }
+    if (filedCount > 0) {
+      lines.push(
+        `  (${filedCount} signal(s) filed as bd tickets — note: this happens in dry-run too, so dry-runs are not fully read-only)`,
+      );
+    }
+  }
+
+  if (result.proposalsReceived === 0 && result.codeIssues.length === 0 && result.enforcementSignals.length === 0) {
     conclusion = "Conclusion: no generalizable friction found — harness unchanged.";
   } else if (result.adopted.length > 0) {
     conclusion = result.dryRun
       ? `Conclusion: ${result.adopted.length} change(s) would be adopted (dry-run — nothing committed).`
       : `Conclusion: ${result.adopted.length} change(s) adopted and committed to the harness.`;
+  } else if (result.enforcementSignals.length > 0) {
+    conclusion = `Conclusion: no changes adopted, but ${result.enforcementSignals.length} enforcement signal(s) — existing rules are being violated; see the signals above.`;
   } else {
     conclusion = "Conclusion: no changes adopted — harness unchanged.";
   }
@@ -569,6 +725,7 @@ async function runRetroImpl(
       rejected: [],
       skipped: [],
       codeIssues: [],
+      enforcementSignals: [],
     };
     return { ...base, summary: formatRetroSummary(base) };
   }
@@ -759,6 +916,20 @@ async function runRetroImpl(
   let completedBefore: number;
   let issueMeta: { raw: string; thinking?: string; durationMs: number; retries: number } | undefined;
 
+  // Duplicate rejections/skips are enforcement signals: the rule exists but friction
+  // still happens. Collected across the whole run, reported always, filed to bd when
+  // options.enforcementBd is set.
+  const enforcementSignals: EnforcementSignal[] = [];
+  const recordEnforcement = (
+    proposal: Proposal,
+    source: EnforcementSignal["source"],
+    reason: string,
+  ) => {
+    if (isEnforcementReason(reason)) {
+      enforcementSignals.push(enforcementSignalFromProposal(proposal, source, reason));
+    }
+  };
+
   const persistProgress = (nextIndex: number) => {
     throwIfAborted();
     if (!dryRun) {
@@ -775,6 +946,7 @@ async function runRetroImpl(
         rejected,
         skipped,
         codeIssues,
+        enforcementSignals,
       });
     }
   };
@@ -790,6 +962,7 @@ async function runRetroImpl(
     rejected = checkpoint.rejected;
     skipped = checkpoint.skipped;
     codeIssues = checkpoint.codeIssues ?? [];
+    enforcementSignals.push(...(checkpoint.enforcementSignals ?? []));
     completedBefore = totalProposals - issues.length;
   } else {
     throwIfAborted();
@@ -1021,6 +1194,7 @@ async function runRetroImpl(
       if (exact) {
         const reason = `Exact content hash already exists in ${exact.path}.`;
         skipped.push({ id: safeProposal.id, path: safeProposal.path, title: safeProposal.title, reason });
+        recordEnforcement(safeProposal, "exact-duplicate", reason);
         emitDecision(issueIndex, "skipped", safeProposal, reason);
         persistProgress(issueIndex + 1);
         continue;
@@ -1038,6 +1212,7 @@ async function runRetroImpl(
           if (match && match.score >= config.dedupHigh) {
             const reason = `Embedding duplicate (${match.score.toFixed(3)}) of ${match.path}.`;
             skipped.push({ id: safeProposal.id, path: safeProposal.path, title: safeProposal.title, reason });
+            recordEnforcement(safeProposal, "embedding-duplicate", reason);
             emitDecision(issueIndex, "skipped", safeProposal, reason);
             persistProgress(issueIndex + 1);
             continue;
@@ -1134,17 +1309,19 @@ async function runRetroImpl(
 
     if (review.verdict === "reject") {
       emitDecision(issueIndex, "rejected", safeProposal, `Reviewer: ${review.reason}`);
+      const reviewReason = `Reviewer: ${review.reason}`;
       const reviewDecisionSha = recordRejection(safeProposal, {
-        verdict: "reject", reason: `Reviewer: ${review.reason}`, oscillationRisk: "low",
+        verdict: "reject", reason: reviewReason, oscillationRisk: "low",
       });
       rejected.push({
         id: safeProposal.id,
         path: safeProposal.path,
         title: safeProposal.title,
-        reason: `Reviewer: ${review.reason}`,
+        reason: reviewReason,
         oscillationRisk: "low",
         decisionSha: reviewDecisionSha,
       });
+      recordEnforcement(safeProposal, "judge-rejected", reviewReason);
       persistProgress(issueIndex + 1);
       continue;
     }
@@ -1290,6 +1467,7 @@ async function runRetroImpl(
         oscillationRisk: verdict.oscillationRisk,
         decisionSha,
       });
+      recordEnforcement(safeProposal, "judge-rejected", verdict.reason);
     }
     persistProgress(issueIndex + 1);
   }
@@ -1499,6 +1677,18 @@ async function runRetroImpl(
   });
 
   if (!finalizing) throwIfAborted();
+  // File enforcement signals (duplicate rejections) as bd leaves when configured.
+  // Runs in both modes: a dry-run discovers real friction too, and these tickets are
+  // the owner-ordered way to keep the "rule violated" signal alive.
+  if (options.enforcementBd?.parentEpic && enforcementSignals.length > 0) {
+    const filed = await fileEnforcementSignalsWithBd(
+      enforcementSignals,
+      options.enforcementBd.parentEpic,
+      options.enforcementBd.cwd ?? process.cwd(),
+    );
+    enforcementSignals.length = 0;
+    enforcementSignals.push(...filed);
+  }
   if (!dryRun) {
     assertHarnessUnchanged();
     saveState(config.stateFile, {
@@ -1527,6 +1717,7 @@ async function runRetroImpl(
     rejected,
     skipped,
     codeIssues,
+    enforcementSignals,
   };
   runLog.verdicts = rejected;
   runLog.skipReasons = skipped.map((item) => item.reason);

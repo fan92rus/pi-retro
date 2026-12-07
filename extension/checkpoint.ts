@@ -53,6 +53,8 @@ export interface RetroCheckpoint {
   skipped: SkippedOutcome[];
   /** Optional only for checkpoints written before code_issue routing existed. */
   codeIssues?: import("./retro.ts").FiledIssue[];
+  /** Optional only for checkpoints written before enforcement signals existed. */
+  enforcementSignals?: import("./retro.ts").EnforcementSignal[];
 }
 
 export function checkpointPathFor(stateFile: string): string {

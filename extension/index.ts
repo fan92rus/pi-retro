@@ -780,6 +780,13 @@ export async function handleRetroCommand(
       benchmarkRunner: benchRunnerOverride,
       authResolver: retroAuthResolver,
       signal: controller.signal,
+      enforcementBd:
+        config.enforcement.bdParentEpic
+          ? {
+              parentEpic: config.enforcement.bdParentEpic,
+              cwd: config.enforcement.bdCwd || undefined,
+            }
+          : undefined,
       onStream: (event: RetroStreamEvent) => {
         if (event.kind === "reset") {
           streamState = "idle";
