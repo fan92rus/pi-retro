@@ -744,3 +744,34 @@ test("runBenchmarkCompare ignores a regression that a re-run does not reproduce"
   assert.equal(bench.regressions, 0);
   assert.match(bench.results[0]!.reason, /not reproduced/);
 });
+
+test("tool_error friction snapshots include the triggering error in their context (retro-xud)", async () => {
+  const { buildSessionDigest } = await import("../extension/sessions.ts");
+  const records = [
+    { type: "session", version: 3, id: "xud-sess", cwd: "/w/proj" },
+    { type: "message", id: "1", parentId: null, message: { role: "user", content: "apply the edits to prepare-slot.mjs" } },
+    { type: "message", id: "2", parentId: "1", message: { role: "assistant", content: [{ type: "toolCall", name: "edit", arguments: { path: "docs/plans/taskflow-pilot/campaign/prepare-slot.mjs", edits: [{ oldText: "const x = 1" }] } }] } },
+    { type: "message", id: "3", parentId: "2", message: { role: "toolResult", toolName: "edit", isError: true, content: "Found 2 occurrences of edits[1] in docs/plans/taskflow-pilot/campaign/prepare-slot.mjs. Each oldText must be unique." } },
+  ];
+  const raw = records.map((r) => JSON.stringify(r)).join("\n");
+  const digest = buildSessionDigest(raw, "/x/proj/xud-sess.jsonl", 1000, 400);
+
+  const snap = digest.frictionSnapshots?.find((s) => s.kind === "tool_error");
+  assert.ok(snap, "tool_error snapshot exists");
+  const lastCtx = snap!.context[snap!.context.length - 1]!;
+  assert.ok(
+    lastCtx.text.includes("Found 2 occurrences"),
+    `snapshot context must include the triggering error, got: ${lastCtx.text.slice(0, 80)}`,
+  );
+
+  // An eval built from this snapshot carries the concrete error into the eval prompt —
+  // the runner can name the file and widen the anchor without asking for file contents.
+  const evalCase = buildFrictionEvalFromProposal(
+    { id: "anchor-safety", path: "skills/edit-anchor-safety/SKILL.md", title: "safe edit anchoring", evidence: ["Found 2 occurrences"] },
+    [digest],
+    "2026-12-07T00:00:00Z",
+  );
+  assert.ok(evalCase);
+  assert.ok(evalCase!.avoidedMistake?.includes("Found 2 occurrences"));
+  assert.ok(evalCase!.context?.some((t) => t.text.includes("Found 2 occurrences")));
+});

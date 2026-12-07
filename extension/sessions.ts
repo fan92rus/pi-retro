@@ -394,9 +394,12 @@ export function buildSessionDigest(
         toolErrorCount += 1;
         previousWasError = true;
         const detail = `${toolLabel} error: ${shortText || "(no error output)"}`;
-        recordFriction("tool_error", detail);
         excerpts.push(`TOOL_ERROR(${toolLabel}): ${shortText || "(no error output)"}`);
         pushTurn("toolResult", `TOOL_ERROR(${toolLabel}): ${shortText || "(no error output)"}`);
+        // The snapshot must INCLUDE the triggering error as its last context turn —
+        // otherwise friction evals built from tool-only sessions get placeholder
+        // context the bench runner cannot act on (retro-xud).
+        recordFriction("tool_error", detail);
       } else {
         previousWasError = false;
       }
