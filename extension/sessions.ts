@@ -15,6 +15,8 @@ export interface NormalizedMessage {
   role: "user" | "assistant" | "toolResult";
   text: string;
   toolCalls: string[];
+  /** Short scrubbed preview of each tool call's arguments (parallel to toolCalls). */
+  toolCallPreviews?: string[];
   toolName?: string;
   isError: boolean;
   aborted: boolean;
@@ -102,16 +104,42 @@ function truncateText(text: string, maxChars: number): string {
   return normalized.slice(0, Math.max(0, maxChars - 1)).trimEnd() + "…";
 }
 
-function extractContent(content: unknown): { text: string; toolCalls: string[] } {
+const TOOL_CALL_PREVIEW_CHARS = 80;
+
+function summarizeToolCallArguments(args: unknown): string {
+  if (args === undefined || args === null) {
+    return "";
+  }
+  if (typeof args === "string") {
+    return args.trim();
+  }
+  if (typeof args !== "object") {
+    return "";
+  }
+  const entries = Object.entries(args as Record<string, unknown>).filter(
+    ([, value]) => value !== undefined && value !== null && value !== "",
+  );
+  if (entries.length === 0) {
+    return "";
+  }
+  return entries.map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(", ");
+}
+
+function extractContent(content: unknown): {
+  text: string;
+  toolCalls: string[];
+  toolCallPreviews: string[];
+} {
   if (typeof content === "string") {
-    return { text: content, toolCalls: [] };
+    return { text: content, toolCalls: [], toolCallPreviews: [] };
   }
   if (!Array.isArray(content)) {
-    return { text: "", toolCalls: [] };
+    return { text: "", toolCalls: [], toolCallPreviews: [] };
   }
 
   const textParts: string[] = [];
   const toolCalls: string[] = [];
+  const toolCallPreviews: string[] = [];
 
   for (const part of content) {
     if (typeof part === "string") {
@@ -129,10 +157,14 @@ function extractContent(content: unknown): { text: string; toolCalls: string[] }
       typeof block.name === "string"
     ) {
       toolCalls.push(block.name);
+      // OpenAI-style arguments (object); Anthropic-style providers may emit `input` instead.
+      const summarized = summarizeToolCallArguments(block.arguments ?? block.input);
+      const preview = truncateText(scrubSecrets(summarized), TOOL_CALL_PREVIEW_CHARS);
+      toolCallPreviews.push(preview);
     }
   }
 
-  return { text: textParts.join("\n"), toolCalls };
+  return { text: textParts.join("\n"), toolCalls, toolCallPreviews };
 }
 
 /**
@@ -215,7 +247,7 @@ export function parseSessionJsonl(
       continue;
     }
 
-    const { text, toolCalls } = extractContent(msg.content);
+    const { text, toolCalls, toolCallPreviews } = extractContent(msg.content);
     const stopReason = typeof msg.stopReason === "string" ? msg.stopReason : undefined;
     const aborted = stopReason === "aborted" || stopReason === "error";
 
@@ -225,6 +257,7 @@ export function parseSessionJsonl(
       role,
       text,
       toolCalls,
+      toolCallPreviews,
       toolName: typeof msg.toolName === "string" ? msg.toolName : undefined,
       isError: Boolean(msg.isError),
       aborted,
@@ -293,9 +326,30 @@ export function buildSessionDigest(
       pushTurn("user", shortText);
       previousWasError = false;
     } else if (msg.role === "assistant") {
-      const toolSummary = msg.toolCalls.length > 0 ? ` [tools: ${msg.toolCalls.join(", ")}]` : "";
+      // Keep the whole excerpt inside the budget: cap the tool summary, then give the
+      // remaining room to shortText. With a tiny budget (< ~30 chars for previews) fall
+      // back to bare tool names so tool-choice evidence is never fully erased.
+      const previewBudget = Math.max(0, maxExcerptChars - 60);
+      const withPreviews = previewBudget >= 30;
+      const toolSummary =
+        msg.toolCalls.length > 0
+          ? ` [tools: ${msg.toolCalls
+              .map((name, i) => {
+                const preview = withPreviews ? msg.toolCallPreviews?.[i] : undefined;
+                return preview ? `${name}(${preview})` : name;
+              })
+              .join(", ")}]`
+          : "";
+      // Names-only summaries always survive (they are the floor of tool-choice evidence);
+      // with-previews summaries are capped to the budget.
+      const boundedSummary =
+        withPreviews && toolSummary.length > previewBudget
+          ? `${toolSummary.slice(0, previewBudget)}…]`
+          : toolSummary;
+      const textBudget = Math.max(0, maxExcerptChars - boundedSummary.length - 12);
+      const boundedText = truncateText(scrubbedText, textBudget);
       if (shortText || toolSummary) {
-        excerpts.push(`ASSISTANT${toolSummary}: ${shortText || "(tool calls only)"}`);
+        excerpts.push(`ASSISTANT${boundedSummary}: ${boundedText || "(tool calls only)"}`);
       }
 
       if (msg.toolCalls.length > 0) {
@@ -317,7 +371,7 @@ export function buildSessionDigest(
       if (msg.aborted) {
         recordFriction("abort", shortText || "Assistant turn aborted or errored");
       }
-      pushTurn("assistant", `${toolSummary ? `${toolSummary.trim()} ` : ""}${shortText}`.trim());
+      pushTurn("assistant", `${boundedSummary ? `${boundedSummary.trim()} ` : ""}${boundedText}`.trim());
       previousWasError = false;
     } else if (msg.role === "toolResult") {
       const toolLabel = msg.toolName ?? "tool";

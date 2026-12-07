@@ -102,6 +102,157 @@ test("buildSessionDigest extracts friction signals, truncates excerpts, and scru
   assert.ok(digest.excerpts[0]!.length <= 130); // "USER: " + 120 chars
 });
 
+test("assistant turns carry a scrubbed argument preview for every tool call", () => {
+  const content = jsonl([
+    { type: "session", version: 3, id: "sess-preview" },
+    {
+      type: "message",
+      id: "1",
+      parentId: null,
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", name: "bash", arguments: { command: "grep -rn 'health' ReLampa/src", timeout: 60 } },
+          { type: "toolCall", name: "ffgrep", arguments: { pattern: "health", path: "src" } },
+          { type: "toolCall", name: "read", arguments: { path: "/etc/keys", token: "sk-proj-secret" } },
+        ],
+      },
+    },
+  ]);
+
+  const digest = buildSessionDigest(content, "/home/bob/.pi/agent/sessions/proj/s2.jsonl", 1000, 400);
+  const assistant = digest.excerpts.find((e) => e.startsWith("ASSISTANT"));
+  assert.ok(assistant, "assistant excerpt expected");
+  assert.ok(assistant!.includes("bash(command=\"grep -rn 'health' ReLampa/src\", timeout=60)"), assistant);
+  assert.ok(assistant!.includes("ffgrep(pattern=\"health\", path=\"src\")"), assistant);
+  assert.ok(assistant!.includes("read(path=\"/etc/keys\""), assistant);
+  assert.ok(assistant!.includes("[REDACTED_SECRET]"), assistant);
+  // Calls without arguments stay plain names
+  const plain = jsonl([
+    { type: "session", version: 3, id: "sess-plain" },
+    { type: "message", id: "1", parentId: null, message: { role: "assistant", content: [{ type: "toolCall", name: "bash" }] } },
+  ]);
+  const plainDigest = buildSessionDigest(plain, "/tmp/p.jsonl", 1000, 200);
+  assert.ok(plainDigest.excerpts.some((e) => e.includes("[tools: bash]")));
+});
+
+test("tool-argument previews redact secrets in nested, camelCase, and hyphenated shapes", () => {
+  const secret = "s3cr3t-value-123456";
+  const content = jsonl([
+    { type: "session", version: 3, id: "sess-nested" },
+    {
+      type: "message",
+      id: "1",
+      parentId: null,
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", name: "safe", arguments: { totalTokens: 12345, path: "/tmp/x" } },
+          { type: "toolCall", name: "bash", arguments: { env: { API_KEY: secret } } },
+          { type: "toolCall", name: "bash", arguments: { env: { apiKey: secret } } },
+          { type: "toolCall", name: "fetch", arguments: { headers: { "X-Api-Key": secret } } },
+          { type: "toolCall", name: "batch", arguments: { calls: [{ token: secret }] } },
+        ],
+      },
+    },
+  ]);
+
+  const digest = buildSessionDigest(content, "/home/bob/.pi/agent/sessions/proj/s3.jsonl", 1000, 200);
+  const assistant = digest.excerpts.find((e) => e.startsWith("ASSISTANT"));
+  assert.ok(assistant, "assistant excerpt expected");
+  assert.ok(!assistant!.includes(secret), `secret leaked: ${assistant}`);
+  assert.ok(assistant!.includes("totalTokens=12345"), "benign numeric values must survive");
+});
+
+test("scrub runs before truncation: secrets straddling the preview cut are fully redacted", () => {
+  // Geometry (computed on the SUMMARIZED preview = command=<JSON.stringify(command)>):
+  // with 60 dashes the sk- secret occupies offsets 69..113 of the preview string, so it
+  // STRADDLES the 80-char preview cut: scrub-then-truncate redacts it before cutting;
+  // truncate-then-scrub would leave the first ~11 chars of the secret visible.
+  const secret = "sk-Q7w6E5zR2tY8uI9oP0aS1dF2gH3jK4lZ5xC6vB7nM";
+  const command = "-".repeat(60) + secret;
+  const content = jsonl([
+    { type: "session", version: 3, id: "sess-straddle" },
+    {
+      type: "message",
+      id: "1",
+      parentId: null,
+      message: { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { command } }] },
+    },
+  ]);
+
+  const digest = buildSessionDigest(content, "/home/bob/.pi/agent/sessions/proj/s4.jsonl", 1000, 200);
+  const assistant = digest.excerpts.find((e) => e.startsWith("ASSISTANT"));
+  assert.ok(assistant, "assistant excerpt expected");
+  assert.ok(!assistant!.includes(secret.slice(0, 8)), `secret prefix leaked: ${assistant}`);
+  // The wrong-order mutation leaves a visible sk- prefix right before the cut.
+  assert.ok(!/sk-[A-Za-z0-9]{4}/.test(assistant!), `partial secret shape leaked: ${assistant}`);
+});
+
+test("tool summary stays inside the excerpt budget for many tool calls", () => {
+  const longCommand = "x".repeat(200);
+  const calls = Array.from({ length: 10 }, (_, i) => ({
+    type: "toolCall",
+    name: `bash${i}`,
+    arguments: { command: longCommand },
+  }));
+  const content = jsonl([
+    { type: "session", version: 3, id: "sess-budget" },
+    { type: "message", id: "1", parentId: null, message: { role: "assistant", content: calls } },
+  ]);
+
+  const digest = buildSessionDigest(content, "/tmp/budget.jsonl", 1000, 500);
+  const assistant = digest.excerpts.find((e) => e.startsWith("ASSISTANT"));
+  assert.ok(assistant, "assistant excerpt expected");
+  assert.ok(assistant!.length <= 520, `excerpt over budget: ${assistant!.length}`);
+  assert.ok(assistant!.includes("…]"), "truncated summary must be marked");
+});
+
+test("long assistant text shrinks to keep the excerpt within budget alongside previews", () => {
+  const longCommand = "y".repeat(150);
+  const calls = Array.from({ length: 10 }, (_, i) => ({
+    type: "toolCall",
+    name: `bash${i}`,
+    arguments: { command: longCommand },
+  }));
+  const longText = "z".repeat(500);
+  const content = jsonl([
+    { type: "session", version: 3, id: "sess-text-budget" },
+    {
+      type: "message",
+      id: "1",
+      parentId: null,
+      message: { role: "assistant", content: [...calls, { type: "text", text: longText }] },
+    },
+  ]);
+
+  const digest = buildSessionDigest(content, "/tmp/text-budget.jsonl", 1000, 500);
+  const assistant = digest.excerpts.find((e) => e.startsWith("ASSISTANT"));
+  assert.ok(assistant, "assistant excerpt expected");
+  assert.ok(assistant!.length <= 520, `excerpt over budget: ${assistant!.length}`);
+  assert.ok(assistant!.includes("z"), "some text must survive alongside the tool summary");
+});
+
+test("tiny maxExcerptChars falls back to bare tool names instead of erasing them", () => {
+  const content = jsonl([
+    { type: "session", version: 3, id: "sess-tiny" },
+    {
+      type: "message",
+      id: "1",
+      parentId: null,
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", name: "ffgrep", arguments: { pattern: "x".repeat(120), path: "src" } }],
+      },
+    },
+  ]);
+
+  const digest = buildSessionDigest(content, "/tmp/tiny.jsonl", 1000, 55);
+  const assistant = digest.excerpts.find((e) => e.startsWith("ASSISTANT"));
+  assert.ok(assistant, "assistant excerpt expected");
+  assert.ok(assistant!.includes("ffgrep"), `tool name must survive tiny budget: ${assistant}`);
+});
+
 test("collectSessions scans nested project dirs and respects lastRunIso + processedSessions", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-retro-sessions-"));
   try {

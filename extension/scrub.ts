@@ -78,11 +78,22 @@ const SCRUB_RULES: ScrubRule[] = [
     pattern: /\bnpm_[A-Za-z0-9]{20,}\b/g,
     replacement: "[REDACTED_NPM_TOKEN]",
   },
-  // .env / config assignments for sensitive keys
+  // .env / config assignments for sensitive keys.
+  // Whole-token key guard: tool-argument previews JSON-stringify values ("KEY":"value",
+  // nested objects, arrays), so keys may be quoted, camelCase or hyphenated and preceded
+  // by JSON delimiters. The lookbehind keeps the key a whole token (totalTokens,
+  // tokenizer, secretary survive; apiKey, auth_token, X-Api-Key redact), and the bounded
+  // {0,64} namespace prefix keeps matching linear on pathological inputs while covering
+  // separator-less camelCase forms like appSecret=/dbPassword=/sessionToken=.
   {
     pattern:
-      /\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|CLIENT_SECRET|ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_KEY|PASSWORD|PASSWD|DATABASE_URL|SECRET|TOKEN)\s*[:=]\s*["']?)([^\s"'`,;]{6,})(["']?)/gi,
-    replacement: (_match: string, prefix: string, value: string, suffix: string) => {
+      /(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]{0,64})?(?:API[-_]?KEY|SECRET[-_]?KEY|CLIENT[-_]?SECRET|ACCESS[-_]?KEY|AUTH[-_]?TOKEN|ACCESS[-_]?TOKEN|REFRESH[-_]?TOKEN|PRIVATE[-_]?KEY|PASSWORD|PASSWD|DATABASE[-_]?URL|SECRET|TOKEN)\s*\\?["']?\s*[:=]\s*\\?["']?)([^\s"'`,;]{6,})(\\?["']?)/gi,
+    replacement: (
+      _match: string,
+      prefix: string,
+      value: string,
+      suffix: string,
+    ) => {
       if (value.startsWith("[REDACTED")) {
         return `${prefix}${value}${suffix}`;
       }
