@@ -379,10 +379,12 @@ async function fileCodeIssuesWithBd(
       } else {
         const { spawnSync } = await import("node:child_process");
         // --json gives a stable "id" field; plain stdout embeds the id in prose.
+        // No shell: bd resolves directly on PATH in tests and on this machine, and
+        // shell:true on Windows breaks arguments containing spaces (cmd re-splits them).
         const result = spawnSync(
           "bd",
           ["create", "--parent", parentEpic, "--title", issue.title, "--description", description, "--json"],
-          { cwd, encoding: "utf8", timeout: 30_000, shell: process.platform === "win32" },
+          { cwd, encoding: "utf8", timeout: 30_000 },
         );
         if (result.status !== 0) {
           throw new Error(result.stderr?.trim() || `bd create exited ${result.status}`);
