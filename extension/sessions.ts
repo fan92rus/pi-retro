@@ -96,6 +96,20 @@ const CORRECTION_PATTERNS: RegExp[] = [
   /^\s*actually[,\s]/i,
 ];
 
+/**
+ * Orchestration frames are engine-to-worker instructions (taskflow/agile campaigns), not
+ * owner feedback. They routinely contain rule text like "HARD RULES: never call bd, never
+ * edit .beads/" that matches correction regexes and would poison friction stats with
+ * protocol noise. A false negative (a real correction phrased as a task brief) is far
+ * cheaper than a false positive here.
+ */
+function isOrchestrationFrame(text: string): boolean {
+  if (/^Task: /.test(text.trim())) {
+    return true;
+  }
+  return text.includes(".taskflow-mvp/");
+}
+
 function truncateText(text: string, maxChars: number): string {
   const normalized = text.replace(/\s+/g, " ").trim();
   if (normalized.length <= maxChars) {
@@ -318,8 +332,9 @@ export function buildSessionDigest(
         excerpts.push(`USER: ${shortText}`);
       }
       const isCorrection =
-        CORRECTION_PATTERNS.some((re) => re.test(scrubbedText)) ||
-        (previousWasError && scrubbedText.trim().length > 0 && scrubbedText.trim().length < 220);
+        !isOrchestrationFrame(scrubbedText) &&
+        (CORRECTION_PATTERNS.some((re) => re.test(scrubbedText)) ||
+          (previousWasError && scrubbedText.trim().length > 0 && scrubbedText.trim().length < 220));
       if (isCorrection && shortText) {
         recordFriction("user_correction", shortText);
       }

@@ -293,3 +293,23 @@ test("collectSessions scans nested project dirs and respects lastRunIso + proces
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("orchestration frames (taskflow task briefs) do not count as user corrections", () => {
+  const brief = [
+    "Task: Continue the SAME worker session. Cycle 1. HARD RULES: never call bd, never commit,",
+    "never edit .beads/. If needsRepair is true, inspect .taskflow-mvp/gates.log and fix blockers.",
+    "Status: {\"cycle\":1,\"done\":false,\"blockers\":[\"[-correctness] Acceptance requires a regression\"]}",
+  ].join("\n");
+  const content = jsonl([
+    { type: "session", version: 3, id: "sess-orch" },
+    { type: "message", id: "1", parentId: null, message: { role: "user", content: brief } },
+    { type: "message", id: "2", parentId: "1", message: { role: "assistant", content: "ok" } },
+    { type: "message", id: "3", parentId: "2", message: { role: "user", content: "wrong file — edit the skill, not the source" } },
+  ]);
+
+  const digest = buildSessionDigest(content, "/x/proj/s-orch.jsonl", 1000, 300);
+  const corrections = digest.frictionSignals.filter((s) => s.kind === "user_correction");
+  assert.equal(corrections.length, 1, "the real correction must still fire");
+  assert.ok(corrections[0]!.detail.includes("wrong file"));
+  assert.ok(!digest.frictionSignals.some((s) => s.kind === "user_correction" && s.detail.startsWith("Task:")));
+});
