@@ -57,7 +57,7 @@ import {
   buildJudgePrompt,
   promptDefinition,
   buildReviewPrompt,
-  parseIssues,
+  parseSpotterOutput,
   parseJudgeVerdict,
   parseProposals,
   parseReviewVerdict,
@@ -67,6 +67,7 @@ import {
   type Proposal,
   type RetroIssue,
   type ReviewVerdict,
+  type SuppressedIssue,
 } from "./prompts.ts";
 import {
   estimateHistoricalSavings,
@@ -376,6 +377,11 @@ export interface RetroRunResult {
    * the problem is enforcement, and the signal must reach the calling agent (and bd).
    */
   enforcementSignals: EnforcementSignal[];
+  /**
+   * Friction the spotter recognized but withheld (already covered by an existing rule).
+   * A covered rule that still gets violated is an enforcement problem; never dropped.
+   */
+  suppressedIssues: SuppressedIssue[];
   summary: string;
 }
 
@@ -580,8 +586,23 @@ export function formatRetroSummary(result: Omit<RetroRunResult, "summary">): str
     }
   }
 
+  if (result.suppressedIssues.length > 0) {
+    lines.push(
+      "Suppressed by spotter (already covered by existing rules — the friction still happened, check/enforce):",
+    );
+    for (const item of result.suppressedIssues) {
+      lines.push(`  ! [suppressed] ${item.title}`);
+      lines.push(`    covered by: ${truncateReason(item.coveredBy, 240)}`);
+      for (const ev of item.evidence.slice(0, 2)) {
+        lines.push(`    evidence: ${truncateReason(ev, 200)}`);
+      }
+    }
+  }
+
   if (result.proposalsReceived === 0 && result.codeIssues.length === 0 && result.enforcementSignals.length === 0) {
-    conclusion = "Conclusion: no generalizable friction found — harness unchanged.";
+    conclusion = result.suppressedIssues.length > 0
+      ? `Conclusion: no new issues — but ${result.suppressedIssues.length} pattern(s) violate existing rules (suppressed, see above).`
+      : "Conclusion: no generalizable friction found — harness unchanged.";
   } else if (result.adopted.length > 0) {
     conclusion = result.dryRun
       ? `Conclusion: ${result.adopted.length} change(s) would be adopted (dry-run — nothing committed).`
@@ -726,6 +747,7 @@ async function runRetroImpl(
       skipped: [],
       codeIssues: [],
       enforcementSignals: [],
+      suppressedIssues: [],
     };
     return { ...base, summary: formatRetroSummary(base) };
   }
@@ -920,6 +942,7 @@ async function runRetroImpl(
   // still happens. Collected across the whole run, reported always, filed to bd when
   // options.enforcementBd is set.
   const enforcementSignals: EnforcementSignal[] = [];
+  const suppressedIssues: SuppressedIssue[] = [];
   const recordEnforcement = (
     proposal: Proposal,
     source: EnforcementSignal["source"],
@@ -947,6 +970,7 @@ async function runRetroImpl(
         skipped,
         codeIssues,
         enforcementSignals,
+        suppressedIssues,
       });
     }
   };
@@ -963,6 +987,7 @@ async function runRetroImpl(
     skipped = checkpoint.skipped;
     codeIssues = checkpoint.codeIssues ?? [];
     enforcementSignals.push(...(checkpoint.enforcementSignals ?? []));
+    suppressedIssues.push(...(checkpoint.suppressedIssues ?? []));
     completedBefore = totalProposals - issues.length;
   } else {
     throwIfAborted();
@@ -976,7 +1001,7 @@ async function runRetroImpl(
     const issueResult = await callJson(
       config.proposer,
       issuePrompt,
-      (raw) => parseIssues(raw, cap),
+      (raw) => parseSpotterOutput(raw, cap),
       {
         phase: "issues",
         label: `spotting issues across ${digests.length} session(s)`,
@@ -987,7 +1012,8 @@ async function runRetroImpl(
         timeoutMs: config.proposer.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
       },
     );
-    issues = issueResult.value;
+    issues = issueResult.value.issues;
+    suppressedIssues.push(...issueResult.value.suppressed);
     // code_issue problems target foreign code the harness cannot patch: route them
     // out of the draft loop entirely (no draft/review/judge calls wasted) and file
     // them per options.fileCodeIssues instead.
@@ -1718,6 +1744,7 @@ async function runRetroImpl(
     skipped,
     codeIssues,
     enforcementSignals,
+    suppressedIssues,
   };
   runLog.verdicts = rejected;
   runLog.skipReasons = skipped.map((item) => item.reason);

@@ -55,6 +55,8 @@ export interface RetroCheckpoint {
   codeIssues?: import("./retro.ts").FiledIssue[];
   /** Optional only for checkpoints written before enforcement signals existed. */
   enforcementSignals?: import("./retro.ts").EnforcementSignal[];
+  /** Optional only for checkpoints written before the suppressed channel existed. */
+  suppressedIssues?: import("./prompts.ts").SuppressedIssue[];
 }
 
 export function checkpointPathFor(stateFile: string): string {

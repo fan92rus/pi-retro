@@ -47,6 +47,18 @@ export interface RetroIssue {
   testCommand?: string;
 }
 
+/**
+ * A friction pattern the spotter recognized but did NOT report as an issue because an
+ * existing harness rule already covers it (spotter rule 5). "Already covered" + recurring
+ * friction = the rule exists but is not being followed; the owner must see that instead
+ * of the pattern vanishing into spotter silence.
+ */
+export interface SuppressedIssue {
+  title: string;
+  coveredBy: string;
+  evidence: string[];
+}
+
 const VALID_ACTIONS = new Set<ProposalAction>(["add", "update", "expand", "shrink"]);
 const VALID_RISKS = new Set<"none" | "low" | "high">(["none", "low", "high"]);
 
@@ -177,9 +189,41 @@ function issueFromObject(item: unknown): RetroIssue {
 
 /** Parse the issue list: which generalizable problems the sessions reveal. */
 export function parseIssues(rawText: string, maxIssues: number): RetroIssue[] {
+  return parseSpotterOutput(rawText, maxIssues).issues;
+}
+
+function suppressedFromObject(item: unknown): SuppressedIssue {
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    throw new Error("Each suppressed entry must be a JSON object.");
+  }
+  const obj = item as Record<string, unknown>;
+  if (typeof obj.title !== "string" || obj.title.trim().length === 0) {
+    throw new Error("Suppressed entry missing non-empty string field 'title'.");
+  }
+  if (typeof obj.coveredBy !== "string" || obj.coveredBy.trim().length === 0) {
+    throw new Error(`Suppressed entry '${obj.title}' missing non-empty string field 'coveredBy'.`);
+  }
+  return {
+    title: obj.title.trim(),
+    coveredBy: obj.coveredBy.trim(),
+    evidence: coerceEvidence(obj.evidence, `Suppressed entry '${obj.title}'`),
+  };
+}
+
+/**
+ * Parse the full spotter output: issues to route into the pipeline plus suppressed
+ * entries (friction the spotter recognized but withheld because an existing rule covers
+ * it — spotter rule 5). Suppressed entries never enter draft/review/judge; they surface
+ * in the summary so a covered-but-violated rule stays visible to the owner.
+ */
+export function parseSpotterOutput(rawText: string, maxIssues: number): { issues: RetroIssue[]; suppressed: SuppressedIssue[] } {
   let parsed = extractJson(rawText);
+  let suppressedRaw: unknown[] = [];
   if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
     const rec = parsed as Record<string, unknown>;
+    if (Array.isArray(rec.suppressed)) {
+      suppressedRaw = rec.suppressed;
+    }
     const wrapped = rec.issues ?? rec.items ?? rec.problems;
     if (Array.isArray(wrapped)) {
       parsed = wrapped;
@@ -191,10 +235,7 @@ export function parseIssues(rawText: string, maxIssues: number): RetroIssue[] {
     throw new Error("Issue output must be a JSON array.");
   }
   const items = maxIssues > 0 ? parsed.slice(0, maxIssues) : parsed;
-  if (items.length === 0) {
-    return [];
-  }
-  const valid: RetroIssue[] = [];
+  const issues: RetroIssue[] = [];
   let firstError: unknown;
   for (const item of items) {
     if (item && typeof item === "object" && !Array.isArray(item)) {
@@ -202,15 +243,23 @@ export function parseIssues(rawText: string, maxIssues: number): RetroIssue[] {
       if (typeof kind === "string" && !["harness_patch", "code_issue", "tool_plugin_idea"].includes(kind)) continue;
     }
     try {
-      valid.push(issueFromObject(item));
+      issues.push(issueFromObject(item));
     } catch (err) {
       firstError ??= err;
     }
   }
-  if (valid.length === 0 && firstError) {
-    throw firstError;
+  const suppressed: SuppressedIssue[] = [];
+  for (const item of suppressedRaw) {
+    try {
+      suppressed.push(suppressedFromObject(item));
+    } catch (err) {
+      firstError ??= err;
+    }
   }
-  return valid;
+  if (issues.length === 0 && suppressed.length === 0 && (firstError || items.length > 0)) {
+    throw firstError ?? new Error("Issue output contained no valid entries.");
+  }
+  return { issues, suppressed };
 }
 
 export function parseJudgeVerdict(rawText: string): JudgeVerdict {
@@ -412,7 +461,7 @@ export function buildIssuePrompt(params: {
     "2. An issue must be a GENERAL recurring problem (cross-project), not a one-off task mistake. Merge duplicates.",
     "3. Every issue MUST cite concrete session evidence (session ID + quote/pattern).",
     "4. ANTI-OSCILLATION: Inspect the COMPLETE git history and DECISIONS.md. Do not re-report an issue whose fix was already adopted, nor a previously rejected idea, unless new evidence shows it still recurs.",
-    "5. ALREADY COVERED = NO ISSUE: Before reporting an issue, check the CURRENT HARNESS TREE and the content of existing AGENTS.md/skills it names. If an existing rule already states the same point — even in different words — the issue is already covered; do NOT report it. Paraphrase-duplication counts as duplication.",
+    "5. ALREADY COVERED = SUPPRESSED, not invisible: Before reporting an issue, check the CURRENT HARNESS TREE and the content of existing AGENTS.md/skills it names. If an existing rule already states the same point — even in different words — do NOT add it to \"issues\"; instead add one entry to the top-level \"suppressed\" array (same JSON object, kind = \"suppressed\") with coveredBy naming the existing rule/file and the same session evidence. A covered rule that still gets violated is an enforcement problem the owner must see. Paraphrase-duplication counts as duplication.",
     "6. Classify every issue with kind: harness_patch, code_issue, or tool_plugin_idea. For code_issue include evidenceRefs, targetPath, acceptance, and testCommand; all must be nonempty strings (evidenceRefs is an array).",
     "6b. TOOL CHOICE is a first-class friction source: assistant turns show the tools called with short argument previews. When the agent repeatedly picks a slow, unavailable, or otherwise worse tool while a faster/better equivalent is available — e.g. shelling out to raw grep/find/cat when dedicated search/read tools exist — report the issue even though no tool ever errored. Cite the repeated pattern, not one call. Classify it harness_patch when the fix is a harness rule, tool_plugin_idea when the fix is a missing tool or plugin. Merge all tool-choice evidence into one issue, not one per tool pair.",
     "7. Describe the problem only — do NOT prescribe a file, action, or solution (that is the proposal phase).",
@@ -426,6 +475,10 @@ export function buildIssuePrompt(params: {
     '    "evidence": ["session <id>: <concrete friction observation>"]',
     "  }",
     "]",
+    "",
+    "When one or more issues are suppressed by rule 5, return an object instead of a bare array:",
+    '{ "issues": [ ...same issue objects... ], "suppressed": [ { "title": "Concise pattern", "coveredBy": "AGENTS.md §N / skills/x/SKILL.md — what the existing rule says", "evidence": ["session <id>: <observation showing the covered rule was still violated>"] } ] }',
+    "A bare array is still accepted (treated as issues-only).",
   ].join("\n");
   return { system, user: harnessContextUser(params) };
 }

@@ -1475,6 +1475,7 @@ test("formatRetroSummary states the conclusion and shows judge reasons for adopt
     skipped: [],
     codeIssues: [],
     enforcementSignals: [],
+      suppressedIssues: [],
   });
   assert.ok(summary.includes("Conclusion: 1 change(s) adopted and committed"));
   assert.ok(summary.includes("1 rejection(s) logged in DECISIONS.md"));
@@ -1496,6 +1497,7 @@ test("formatRetroSummary states the conclusion and shows judge reasons for adopt
     skipped: [],
     codeIssues: [],
     enforcementSignals: [],
+      suppressedIssues: [],
   });
   assert.ok(noneAdopted.includes("Conclusion: no changes adopted — harness unchanged."));
 
@@ -1508,6 +1510,7 @@ test("formatRetroSummary states the conclusion and shows judge reasons for adopt
     skipped: [],
     codeIssues: [],
     enforcementSignals: [],
+      suppressedIssues: [],
   });
   assert.ok(noProposals.includes("Conclusion: no generalizable friction found"));
 
@@ -1520,6 +1523,7 @@ test("formatRetroSummary states the conclusion and shows judge reasons for adopt
     skipped: [],
     codeIssues: [],
     enforcementSignals: [],
+      suppressedIssues: [],
   });
   assert.ok(dryRun.includes("would be adopted (dry-run — nothing committed)"));
 });
@@ -3186,4 +3190,64 @@ test("ROI keyword matching: ENOENT proposals match real ENOENT friction, generic
   const generic = { ...proposal, title: "Improve the overall workflow quality", evidence: ["sessions showed problems"] };
   const est2 = estimateHistoricalSavings(generic as never, [digest]);
   assert.equal(est2.matchingFrictionTurns, 0, "generic proposal must not match");
+});
+
+test("spotter-suppressed issues (already covered) surface in the summary without draft/judge calls", async () => {
+  const fx = setupFixture();
+  try {
+    let draftOrJudge = 0;
+    const suppressed = [{
+      id: "sup-1", kind: "suppressed",
+      title: "Agent shells out to raw grep while dedicated search tools exist",
+      description: "Covered by AGENTS.md section 9 but the friction repeats.",
+      evidence: ["session sess-abc: 5 file-greps via bash"],
+      coveredBy: "AGENTS.md section 9 search-tool checklist",
+    }];
+    const llm: LlmClient = {
+      async complete(model, prompt) {
+        if (model.model === "proposer-model-a") {
+          if (prompt.system.includes("Issue Spotter")) {
+            return JSON.stringify({ issues: [], suppressed });
+          }
+          draftOrJudge++;
+          return JSON.stringify(checkpointProposalList[0]);
+        }
+        if (prompt.system.includes("Proposal Reviewer")) {
+          draftOrJudge++;
+          return JSON.stringify({ verdict: "pass", reason: "ok" });
+        }
+        draftOrJudge++;
+        return adoptVerdict;
+      },
+    };
+    const result = await runRetro(fx.config, { dryRun: true, llm });
+    assert.equal(result.proposalsReceived, 0, "suppressed entries must not become proposals");
+    assert.equal(draftOrJudge, 0, "no draft/review/judge calls for suppressed-only output");
+    assert.equal(result.suppressedIssues.length, 1);
+    assert.equal(result.suppressedIssues[0]?.coveredBy, "AGENTS.md section 9 search-tool checklist");
+    assert.ok(result.summary.includes("Suppressed by spotter"), "summary has the suppressed section");
+    assert.ok(result.summary.includes("[suppressed] Agent shells out to raw grep"));
+    assert.ok(result.summary.includes("violate existing rules"), "conclusion names the suppressed count");
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
+test("parseSpotterOutput accepts bare arrays and {issues, suppressed} objects", async () => {
+  const { parseSpotterOutput } = await import("../extension/prompts.ts");
+  const bare = parseSpotterOutput(JSON.stringify([{ id: "a", kind: "harness_patch", title: "T", description: "D", evidence: [] }]), 5);
+  assert.equal(bare.issues.length, 1);
+  assert.equal(bare.suppressed.length, 0);
+
+  const both = parseSpotterOutput(JSON.stringify({
+    issues: [{ id: "b", kind: "harness_patch", title: "T2", description: "D", evidence: [] }],
+    suppressed: [{ title: "S", coveredBy: "AGENTS.md §3", evidence: ["session s1: x"] }],
+  }), 5);
+  assert.equal(both.issues.length, 1);
+  assert.equal(both.suppressed.length, 1);
+  assert.equal(both.suppressed[0]?.coveredBy, "AGENTS.md §3");
+
+  const empty = parseSpotterOutput(JSON.stringify([]), 5);
+  assert.equal(empty.issues.length, 0);
+  assert.equal(empty.suppressed.length, 0);
 });
