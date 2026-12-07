@@ -80,7 +80,7 @@ export interface PiCommandContext {
     description?: unknown;
     promptGuidelines?: unknown;
     exposure?: string;
-    namespace?: string;
+    namespace?: string | { name: string };
   }>;
   reload(): Promise<void>;
 }

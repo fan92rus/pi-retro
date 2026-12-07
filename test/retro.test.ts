@@ -174,6 +174,43 @@ function reviewStageLlm(
 
 const adoptVerdict = JSON.stringify({ verdict: "adopt", reason: "ok", oscillationRisk: "none" });
 
+// Acceptance: the AVAILABLE TOOLS section must reach all four phase prompts THROUGH
+// runRetro wiring (not just the prompt builders). Mutation contract: this test fails
+// when any single `toolInventoryText,` line in runRetroImpl (issue/draft/review/judge
+// call sites) is removed.
+test("runRetro feeds toolInventory to all four phase prompts", async () => {
+  const fx = setupFixture();
+  try {
+    const proposal: TestProposal = {
+      id: "inv-sentinel", action: "add", path: "skills/inv/SKILL.md", title: "Inv",
+      rationale: "Sentinel proposal for inventory wiring.", evidence: ["session sess-abc: x"],
+      historyCheck: "none", content: "---\nname: inv\ndescription: Inv.\n---\n# Inv\n",
+    };
+    const phasePrompts: Record<string, string> = {};
+    const inner = twoPhaseLlm([proposal], () => adoptVerdict);
+    const llm: LlmClient = {
+      async complete(model, prompt) {
+        if (prompt.system.includes("Issue Spotter")) phasePrompts.spotter = prompt.user;
+        else if (prompt.system.includes("Proposal Reviewer")) phasePrompts.review = prompt.user;
+        else if (model.model === "proposer-model-a") phasePrompts.draft = prompt.user;
+        else phasePrompts.judge = prompt.user;
+        return inner.complete(model, prompt);
+      },
+    };
+    await runRetro(fx.config, { dryRun: true, llm, toolInventory: "INVENTORY-SENTINEL-12345" });
+    for (const phase of ["spotter", "draft", "review", "judge"]) {
+      assert.ok(phasePrompts[phase], `phase ${phase} was not called`);
+      assert.match(phasePrompts[phase]!, /=== AVAILABLE TOOLS \(THIS MACHINE, FROM THE LIVE PI SESSION\) ===/);
+      assert.ok(
+        phasePrompts[phase]!.includes("INVENTORY-SENTINEL-12345"),
+        `phase ${phase} user prompt lost the inventory sentinel`,
+      );
+    }
+  } finally {
+    fs.rmSync(fx.rootDir, { recursive: true, force: true });
+  }
+});
+
 test("run freezes the prompt hash and includes it in the judge decision prompt", async () => {
   const fx = setupFixture();
   try {
@@ -494,20 +531,24 @@ test("tool inventory section reaches all four phase prompts when provided", () =
   assert.doesNotMatch(issueNoInv.user, /ffgrep — prefer bare identifiers/);
 });
 
-// Spotter names the better tool from the list (rule 6b) and the drafter must not invent tool names (3c).
+// Spotter names the better tool from the list (rule 6b); the drafter's 3c rule is
+// gated on the inventory actually being present (M1: never demand names from an empty list).
 test("tool-choice prompts reference the live inventory rules", () => {
   const spotter = buildIssuePrompt({
     harnessTreeText: "", gitHistory: "", decisions: "", sessionDigestsText: "", maxIssues: 3,
   });
-  assert.match(spotter.system, /AVAILABLE TOOLS section lists every tool actually loaded on this machine/);
-  assert.match(spotter.system, /NAME the better tool from the list/);
-  const draft = buildDraftPrompt({
+  assert.match(spotter.system, /AVAILABLE TOOLS section lists the tools declared to the model on this machine/);
+  assert.match(spotter.system, /naming it is diagnostic evidence, not the solution/);
+  const draftBase = {
     issue: checkpointIssues[0]!, issues: checkpointIssues,
     harnessTreeText: "", gitHistory: "", decisions: "", sessionDigestsText: "",
     agentsMdTokens: 10, maxAgentsMdTokens: 100,
-  });
-  assert.match(draft.system, /TOOL NAMES MUST BE REAL/);
-  assert.match(draft.system, /never invent tool names/);
+  };
+  const draftNoInv = buildDraftPrompt({ ...draftBase });
+  assert.doesNotMatch(draftNoInv.system, /TOOL NAMES MUST BE REAL/, "3c emitted without an inventory");
+  const draftWithInv = buildDraftPrompt({ ...draftBase, toolInventoryText: "ffgrep — patterns." });
+  assert.match(draftWithInv.system, /TOOL NAMES MUST BE REAL/);
+  assert.match(draftWithInv.system, /never invent tool names/);
 });
 
 test("prompts distinguish behavior-preserving shrink, existing-skill helpers, and new skills", () => {
