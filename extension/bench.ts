@@ -628,6 +628,7 @@ function execPiAsync(
     cwd: string;
     env: NodeJS.ProcessEnv;
     signal: AbortSignal;
+    stdinText?: string;
   },
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
@@ -641,8 +642,16 @@ function execPiAsync(
       env: options.env,
       signal: options.signal,
       shell: useShell,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [options.stdinText !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
     });
+    if (options.stdinText !== undefined) {
+      // Prompts are passed via stdin, never argv: shell mode lets cmd.exe re-split the
+      // multi-line prompt into separate "commands" — pi received only the first word
+      // ("Here") and answered to a truncated prompt (root cause of empty/degenerate
+      // bench responses on Windows).
+      child.stdin?.write(options.stdinText);
+      child.stdin?.end();
+    }
     let stdout = "";
     let stderr = "";
     child.stdout?.on("data", (chunk: Buffer) => {
@@ -706,7 +715,7 @@ export function createPiCliRunner(options: PiCliRunnerOptions = {}): HarnessRunn
       if (options.model?.model) {
         args.push("--model", options.model.model);
       }
-      args.push("-p", request.prompt);
+      args.push("-p");
 
       try {
         const { stdout } = await execPiAsync(piCommand, args, {
@@ -719,6 +728,7 @@ export function createPiCliRunner(options: PiCliRunnerOptions = {}): HarnessRunn
             HF_HOME: path.join(workspaceDir, ".hf"),
           },
           signal,
+          stdinText: request.prompt,
         });
         return stdout.trim();
       } finally {
