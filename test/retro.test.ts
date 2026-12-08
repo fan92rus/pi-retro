@@ -539,6 +539,9 @@ test("tool-choice prompts reference the live inventory rules", () => {
   });
   assert.match(spotter.system, /AVAILABLE TOOLS section lists the tools declared to the model on this machine/);
   assert.match(spotter.system, /naming it is diagnostic evidence, not the solution/);
+  assert.match(spotter.system, /Inefficiency snapshots show mechanical measurements/);
+  assert.match(spotter.system, /NAME the tool whose purpose covers the target/);
+  assert.equal((spotter.system.match(/6b\./g) ?? []).length, 1, "6b remains one rule");
   const draftBase = {
     issue: checkpointIssues[0]!, issues: checkpointIssues,
     harnessTreeText: "", gitHistory: "", decisions: "", sessionDigestsText: "",
