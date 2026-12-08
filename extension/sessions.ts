@@ -449,7 +449,17 @@ export function buildSessionDigest(
     if (event.calls >= 4 && event.tools.size >= 3) metrics.push(`target churn calls=${event.calls} tools=${event.tools.size}`);
     if (event.firstTokens !== null && event.lastTokens !== null && event.lastTokens - event.firstTokens > 15000) metrics.push(`context growth tokens=${event.lastTokens - event.firstTokens}`);
     if (metrics.length) {
-      const detail = `target=${event.display}; ${metrics.join("; ")}`;
+      // Hint picks the FIRST non-bloat metric in push order (paging -> probe -> churn);
+      // that positional order is part of the contract, pinned by the paging+growth fixture test.
+      const primaryMetric = metrics.find((metric) => !metric.startsWith("context growth")) ?? "";
+      const hint = primaryMetric.startsWith("paging")
+        ? " hint: a ranged read tool replaces offset-window paging"
+        : primaryMetric.startsWith("probe")
+          ? " hint: a dedicated search tool replaces repeated probes"
+          : primaryMetric.startsWith("target churn")
+            ? " hint: one ranged read or a targeted edit replaces tool churn"
+            : "";
+      const detail = `target=${event.display}; ${metrics.join("; ")}${hint ? `;${hint}` : ""}`;
       frictionSignals.push({ kind: "inefficiency", detail });
       if (frictionSnapshots.length < 8 && recentTurns.length > 0) frictionSnapshots.push({ kind: "inefficiency", detail, context: recentTurns.slice(-4).map((t) => ({ ...t })) });
     }
@@ -613,6 +623,8 @@ export function collectRecentSessionsForHistoryCheck(
   return digests;
 }
 
+const MAX_RENDERED_INEFFICIENCY = 5;
+
 export function formatSessionDigests(digests: SessionDigest[]): string {
   if (digests.length === 0) {
     return "(No new sessions)";
@@ -632,8 +644,23 @@ export function formatSessionDigests(digests: SessionDigest[]): string {
       }
       if (d.frictionSignals.length > 0) {
         lines.push("Friction signals:");
+        const inefficiencies = d.frictionSignals
+          .map((sig, index) => ({ sig, index }))
+          .filter(({ sig }) => sig.kind === "inefficiency")
+          .sort((a, b) => {
+            const growth = (detail: string) => Number(detail.match(/context growth tokens=(\d+)/)?.[1] ?? -1);
+            const calls = (detail: string) => Number(detail.match(/target churn calls=(\d+)/)?.[1] ?? -1);
+            return growth(b.sig.detail) - growth(a.sig.detail) || calls(b.sig.detail) - calls(a.sig.detail) || a.index - b.index;
+          });
         for (const sig of d.frictionSignals) {
+          if (sig.kind !== "inefficiency") lines.push(`  - [${sig.kind}] ${sig.detail}`);
+        }
+        for (const { sig } of inefficiencies.slice(0, MAX_RENDERED_INEFFICIENCY)) {
           lines.push(`  - [${sig.kind}] ${sig.detail}`);
+        }
+        const omitted = inefficiencies.slice(MAX_RENDERED_INEFFICIENCY);
+        if (omitted.length > 0) {
+          lines.push(`  - [inefficiency] +${omitted.length} more inefficiency signals (worst: ${omitted[0]!.sig.detail.slice(0, 100)})`);
         }
       }
       if (d.excerpts.length > 0) {

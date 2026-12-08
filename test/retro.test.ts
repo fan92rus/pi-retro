@@ -542,6 +542,8 @@ test("tool-choice prompts reference the live inventory rules", () => {
   assert.match(spotter.system, /Inefficiency snapshots show mechanical measurements/);
   assert.match(spotter.system, /NAME the tool whose purpose covers the target/);
   assert.equal((spotter.system.match(/6b\./g) ?? []).length, 1, "6b remains one rule");
+  assert.match(spotter.system, /High call volume alone is not a defect/);
+  assert.match(spotter.system, /measurement, not friction/);
   const draftBase = {
     issue: checkpointIssues[0]!, issues: checkpointIssues,
     harnessTreeText: "", gitHistory: "", decisions: "", sessionDigestsText: "",

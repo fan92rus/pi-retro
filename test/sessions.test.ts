@@ -6,6 +6,7 @@ import test from "node:test";
 import {
   buildSessionDigest,
   collectSessions,
+  formatSessionDigests,
   parseSessionJsonl,
 } from "../extension/sessions.ts";
 
@@ -334,6 +335,7 @@ test("inefficiency: repeated offset reads of one normalized file emit one paging
   assert.ok(ineff[0]!.detail.includes("500"), ineff[0]!.detail);
   assert.ok(ineff[0]!.detail.includes("710"), ineff[0]!.detail);
   assert.ok(ineff[0]!.detail.includes("900"), ineff[0]!.detail);
+  assert.ok(ineff[0]!.detail.includes("hint: a ranged read tool"), ineff[0]!.detail);
   assert.ok(ineff[0]!.detail.includes("context growth tokens=16000"), ineff[0]!.detail);
 });
 
@@ -352,6 +354,7 @@ test("inefficiency: repeated equivalent bash probes on one file emit one probe-r
   assert.equal(ineff.length, 1, `only Foo.cs reaches 3 probes: ${JSON.stringify(digest.frictionSignals)}`);
   assert.ok(ineff[0]!.detail.includes("probe repetition count=3"), ineff[0]!.detail);
   assert.ok(ineff[0]!.detail.toLowerCase().includes("foo.cs"), ineff[0]!.detail);
+  assert.ok(ineff[0]!.detail.includes("hint: a dedicated search tool"), ineff[0]!.detail);
 });
 
 test("inefficiency: multi-tool churn over one target reports total calls and distinct tools", () => {
@@ -368,6 +371,7 @@ test("inefficiency: multi-tool churn over one target reports total calls and dis
   assert.equal(ineff.length, 1, `churn expected: ${JSON.stringify(digest.frictionSignals)}`);
   // bash + read + ctx_read + edit = 4 distinct tool names over one target.
   assert.ok(ineff[0]!.detail.includes("target churn calls=4 tools=4"), ineff[0]!.detail);
+  assert.ok(ineff[0]!.detail.includes("hint: one ranged read or a targeted edit"), ineff[0]!.detail);
 });
 
 test("inefficiency: context bloat uses measured totalTokens deltas; absent usage fabricates nothing", () => {
@@ -443,4 +447,43 @@ test("orchestration frames (taskflow task briefs) do not count as user correctio
   assert.equal(corrections.length, 1, "the real correction must still fire");
   assert.ok(corrections[0]!.detail.includes("wrong file"));
   assert.ok(!digest.frictionSignals.some((s) => s.kind === "user_correction" && s.detail.startsWith("Task:")));
+});
+
+function renderSignals(frictionSignals: { kind: "inefficiency" | "tool_error"; detail: string }[]): string {
+  return formatSessionDigests([{ sessionId: "render", filePath: "", mtimeMs: 0, turnCount: 1, toolErrorCount: 0, frictionSignals, excerpts: [] }]);
+}
+
+test("digest rendering aggregates inefficiency signals beyond five", () => {
+  const signals = Array.from({ length: 8 }, (_, i) => ({ kind: "inefficiency" as const, detail: `target churn calls=${i} context growth tokens=${i * 100} target-${i}` }));
+  const output = renderSignals(signals);
+  assert.equal((output.match(/  - \[inefficiency\]/g) ?? []).length, 6);
+  assert.match(output, /\+3 more inefficiency signals \(worst: .*target-2/);
+});
+
+test("digest rendering leaves three inefficiency signals unaggregated", () => {
+  const output = renderSignals([1, 2, 3].map(i => ({ kind: "inefficiency" as const, detail: `target-${i}` })));
+  assert.equal((output.match(/  - \[inefficiency\]/g) ?? []).length, 3);
+  assert.doesNotMatch(output, /more inefficiency signals/);
+});
+
+test("digest rendering prioritizes context growth tokens", () => {
+  // The call-heavy signal (calls=12, growth=50) sorts below every pure-growth signal;
+  // swapping the sort keys would invert the order and fail this test.
+  const output = renderSignals([
+    { kind: "inefficiency" as const, detail: "context growth tokens=100 target-a" },
+    { kind: "inefficiency" as const, detail: "context growth tokens=9 target-b" },
+    { kind: "inefficiency" as const, detail: "context growth tokens=3 target-c" },
+    { kind: "inefficiency" as const, detail: "context growth tokens=8 target-d" },
+    { kind: "inefficiency" as const, detail: "context growth tokens=5 target-e" },
+    { kind: "inefficiency" as const, detail: "context growth tokens=7 target-f" },
+    { kind: "inefficiency" as const, detail: "context growth tokens=6 target-g" },
+    { kind: "inefficiency" as const, detail: "context growth tokens=2 target-h" },
+    { kind: "inefficiency" as const, detail: "target churn calls=12 context growth tokens=50 target-i" },
+  ]);
+  assert.deepEqual([...output.matchAll(/target-([a-i])/g)].map(m => m[1]), ["a", "i", "b", "d", "f", "g"]);
+});
+
+test("digest rendering preserves non-inefficiency signals", () => {
+  const output = renderSignals([{ kind: "tool_error", detail: "failure" }, ...Array.from({ length: 6 }, (_, i) => ({ kind: "inefficiency" as const, detail: `signal-${i}` }))]);
+  assert.equal((output.match(/  - \[tool_error\] failure/g) ?? []).length, 1);
 });
