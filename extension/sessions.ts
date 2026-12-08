@@ -15,6 +15,7 @@ export interface NormalizedMessage {
   role: "user" | "assistant" | "toolResult";
   text: string;
   toolCalls: string[];
+  toolCallArguments?: unknown[];
   /** Short scrubbed preview of each tool call's arguments (parallel to toolCalls). */
   toolCallPreviews?: string[];
   toolName?: string;
@@ -26,7 +27,7 @@ export interface NormalizedMessage {
 }
 
 export interface FrictionSignal {
-  kind: "tool_error" | "repeated_tool" | "user_correction" | "abort";
+  kind: "tool_error" | "repeated_tool" | "user_correction" | "abort" | "inefficiency";
   detail: string;
 }
 
@@ -143,17 +144,19 @@ function extractContent(content: unknown): {
   text: string;
   toolCalls: string[];
   toolCallPreviews: string[];
+  toolCallArguments: unknown[];
 } {
   if (typeof content === "string") {
-    return { text: content, toolCalls: [], toolCallPreviews: [] };
+    return { text: content, toolCalls: [], toolCallPreviews: [], toolCallArguments: [] };
   }
   if (!Array.isArray(content)) {
-    return { text: "", toolCalls: [], toolCallPreviews: [] };
+    return { text: "", toolCalls: [], toolCallPreviews: [], toolCallArguments: [] };
   }
 
   const textParts: string[] = [];
   const toolCalls: string[] = [];
   const toolCallPreviews: string[] = [];
+  const toolCallArguments: unknown[] = [];
 
   for (const part of content) {
     if (typeof part === "string") {
@@ -171,6 +174,7 @@ function extractContent(content: unknown): {
       typeof block.name === "string"
     ) {
       toolCalls.push(block.name);
+      toolCallArguments.push(block.arguments ?? block.input);
       // OpenAI-style arguments (object); Anthropic-style providers may emit `input` instead.
       const summarized = summarizeToolCallArguments(block.arguments ?? block.input);
       const preview = truncateText(scrubSecrets(summarized), TOOL_CALL_PREVIEW_CHARS);
@@ -178,7 +182,7 @@ function extractContent(content: unknown): {
     }
   }
 
-  return { text: textParts.join("\n"), toolCalls, toolCallPreviews };
+  return { text: textParts.join("\n"), toolCalls, toolCallPreviews, toolCallArguments };
 }
 
 /**
@@ -261,7 +265,7 @@ export function parseSessionJsonl(
       continue;
     }
 
-    const { text, toolCalls, toolCallPreviews } = extractContent(msg.content);
+    const { text, toolCalls, toolCallPreviews, toolCallArguments } = extractContent(msg.content);
     const stopReason = typeof msg.stopReason === "string" ? msg.stopReason : undefined;
     const aborted = stopReason === "aborted" || stopReason === "error";
 
@@ -272,6 +276,7 @@ export function parseSessionJsonl(
       text,
       toolCalls,
       toolCallPreviews,
+      toolCallArguments,
       toolName: typeof msg.toolName === "string" ? msg.toolName : undefined,
       isError: Boolean(msg.isError),
       aborted,
@@ -296,6 +301,7 @@ export function buildSessionDigest(
   const frictionSignals: FrictionSignal[] = [];
   const frictionSnapshots: FrictionSnapshot[] = [];
   const excerpts: string[] = [];
+  const ineffEvents = new Map<string, { display: string; tools: Set<string>; calls: number; offsets: number[]; probes: Set<string>; probeCount: number; firstTokens: number | null; lastTokens: number | null }>();
   const recentTurns: FrictionContextTurn[] = [];
   let toolErrorCount = 0;
   let lastToolCallSignature = "";
@@ -368,6 +374,36 @@ export function buildSessionDigest(
       }
 
       if (msg.toolCalls.length > 0) {
+        for (let i = 0; i < msg.toolCalls.length; i++) {
+          const tool = msg.toolCalls[i]!;
+          const args = msg.toolCallArguments?.[i] as Record<string, unknown> | undefined;
+          let target = typeof args?.path === "string" ? args.path : typeof args?.file_path === "string" ? args.file_path : "";
+          let probe = "";
+          if (tool === "bash" && typeof args?.command === "string") {
+            const command = args.command;
+            const match = command.match(/\b(?:grep|find|cat)\b[^;|&]*?(?:\s(\S+\.(?:cs|ts|js|json|md|txt)))\s*$/i);
+            if (match) { target = match[1]!.replace(/^['\"]|['\"]$/g, ""); probe = command.replace(/(['\"]).*?\1/g, "TERM").replace(/\s+/g, " ").trim(); }
+          }
+          if (target) {
+            // Normalize the comparison key: backslashes→slashes, strip the drive letter
+            // ("c:/"), strip leading "./", lowercase. 'C:/repo/src/Foo.cs' and
+            // './repo/src/Foo.cs' are the same file; grouping on the suffix path is a
+            // cheap deterministic approximation for a diagnostic-only signal.
+            const key = target
+              .replaceAll("\\", "/")
+              .replace(/^[a-z]:\//i, "")
+              .replace(/^(\.\/)+/, "")
+              .toLowerCase();
+            let event = ineffEvents.get(key);
+            if (!event) { event = { display: scrubSecrets(target), tools: new Set(), calls: 0, offsets: [], probes: new Set(), probeCount: 0, firstTokens: null, lastTokens: null }; ineffEvents.set(key, event); }
+            event.tools.add(tool);
+            event.calls += 1;
+            const offset = args?.offset;
+            if ((tool === "read" || tool === "ctx_read") && typeof offset === "number") event.offsets.push(offset);
+            if (probe) { event.probeCount++; event.probes.add(probe); }
+            if (msg.tokens > 0) { if (event.firstTokens === null) event.firstTokens = msg.tokens; event.lastTokens = msg.tokens; }
+          }
+        }
         const sig = msg.toolCalls.join(",");
         if (sig === lastToolCallSignature) {
           consecutiveSameToolCount += 1;
@@ -403,6 +439,19 @@ export function buildSessionDigest(
       } else {
         previousWasError = false;
       }
+    }
+  }
+
+  for (const event of ineffEvents.values()) {
+    const metrics: string[] = [];
+    if (event.offsets.length >= 3) metrics.push(`paging windows=${event.offsets.length} offsets=${event.offsets.join(",")}`);
+    if (event.probeCount >= 3) metrics.push(`probe repetition count=${event.probeCount}`);
+    if (event.calls >= 4 && event.tools.size >= 3) metrics.push(`target churn calls=${event.calls} tools=${event.tools.size}`);
+    if (event.firstTokens !== null && event.lastTokens !== null && event.lastTokens - event.firstTokens > 15000) metrics.push(`context growth tokens=${event.lastTokens - event.firstTokens}`);
+    if (metrics.length) {
+      const detail = `target=${event.display}; ${metrics.join("; ")}`;
+      frictionSignals.push({ kind: "inefficiency", detail });
+      if (frictionSnapshots.length < 8 && recentTurns.length > 0) frictionSnapshots.push({ kind: "inefficiency", detail, context: recentTurns.slice(-4).map((t) => ({ ...t })) });
     }
   }
 

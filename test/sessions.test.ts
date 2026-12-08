@@ -294,6 +294,137 @@ test("collectSessions scans nested project dirs and respects lastRunIso + proces
   }
 });
 
+// retro-zzl.4: mechanical inefficiency metrics surface as friction without errors.
+// Real NewLampac geometry: repeated offset windows over one .cs file, repeated bash
+// grep probes on the same target, multi-tool churn, context bloat measured by
+// usage.totalTokens deltas. Thresholds: paging >=3 windows, probes >=3, churn
+// calls>=4 && tools>=3, bloat delta > 15000.
+const assistantTurn = (
+  id: string,
+  parentId: string | null,
+  calls: Array<{ name: string; arguments?: unknown }>,
+  tokens = 0,
+  text = "",
+) => ({
+  type: "message",
+  id,
+  parentId,
+  message: {
+    role: "assistant",
+    ...(tokens > 0 ? { usage: { totalTokens: tokens } } : {}),
+    content: [
+      ...calls.map((c) => ({ type: "toolCall", name: c.name, arguments: c.arguments })),
+      ...(text ? [{ type: "text", text }] : []),
+    ],
+  },
+});
+
+test("inefficiency: repeated offset reads of one normalized file emit one paging signal", () => {
+  const content = jsonl([
+    { type: "session", version: 3, id: "sess-paging" },
+    assistantTurn("1", null, [{ name: "read", arguments: { path: "C:\\repo\\src\\Foo.cs", offset: 500, limit: 100 } }], 100000),
+    assistantTurn("2", "1", [{ name: "ctx_read", arguments: { path: "C:/repo/src/foo.cs", offset: 710, limit: 100 } }], 108000),
+    assistantTurn("3", "2", [{ name: "read", arguments: { path: "./repo/src/Foo.cs", offset: 900, limit: 100 } }], 116000),
+  ]);
+
+  const digest = buildSessionDigest(content, "/x/s-paging.jsonl", 1000, 300);
+  const ineff = digest.frictionSignals.filter((s) => s.kind === "inefficiency");
+  assert.equal(ineff.length, 1, `one normalized target expected: ${JSON.stringify(digest.frictionSignals)}`);
+  assert.ok(ineff[0]!.detail.includes("paging windows=3"), ineff[0]!.detail);
+  assert.ok(ineff[0]!.detail.includes("500"), ineff[0]!.detail);
+  assert.ok(ineff[0]!.detail.includes("710"), ineff[0]!.detail);
+  assert.ok(ineff[0]!.detail.includes("900"), ineff[0]!.detail);
+  assert.ok(ineff[0]!.detail.includes("context growth tokens=16000"), ineff[0]!.detail);
+});
+
+test("inefficiency: repeated equivalent bash probes on one file emit one probe-repetition signal", () => {
+  const content = jsonl([
+    { type: "session", version: 3, id: "sess-probes" },
+    assistantTurn("1", null, [{ name: "bash", arguments: { command: 'grep "error" src/Foo.cs' } }]),
+    assistantTurn("2", "1", [{ name: "bash", arguments: { command: 'grep "warn" src/Foo.cs' } }]),
+    assistantTurn("3", "2", [{ name: "bash", arguments: { command: 'grep "TODO" src/Foo.cs' } }]),
+    assistantTurn("4", "3", [{ name: "bash", arguments: { command: 'grep "alpha" src/Bar.cs' } }]),
+    assistantTurn("5", "4", [{ name: "bash", arguments: { command: 'grep "beta" src/Bar.cs' } }]),
+  ]);
+
+  const digest = buildSessionDigest(content, "/x/s-probes.jsonl", 1000, 300);
+  const ineff = digest.frictionSignals.filter((s) => s.kind === "inefficiency");
+  assert.equal(ineff.length, 1, `only Foo.cs reaches 3 probes: ${JSON.stringify(digest.frictionSignals)}`);
+  assert.ok(ineff[0]!.detail.includes("probe repetition count=3"), ineff[0]!.detail);
+  assert.ok(ineff[0]!.detail.toLowerCase().includes("foo.cs"), ineff[0]!.detail);
+});
+
+test("inefficiency: multi-tool churn over one target reports total calls and distinct tools", () => {
+  const content = jsonl([
+    { type: "session", version: 3, id: "sess-churn" },
+    assistantTurn("1", null, [{ name: "bash", arguments: { command: 'grep "err" src/Foo.cs' } }]),
+    assistantTurn("2", "1", [{ name: "read", arguments: { path: "src/Foo.cs", offset: 10, limit: 80 } }]),
+    assistantTurn("3", "2", [{ name: "ctx_read", arguments: { path: "src/Foo.cs", offset: 200, limit: 80 } }]),
+    assistantTurn("4", "3", [{ name: "edit", arguments: { file_path: "src/Foo.cs" } }]),
+  ]);
+
+  const digest = buildSessionDigest(content, "/x/s-churn.jsonl", 1000, 300);
+  const ineff = digest.frictionSignals.filter((s) => s.kind === "inefficiency");
+  assert.equal(ineff.length, 1, `churn expected: ${JSON.stringify(digest.frictionSignals)}`);
+  // bash + read + ctx_read + edit = 4 distinct tool names over one target.
+  assert.ok(ineff[0]!.detail.includes("target churn calls=4 tools=4"), ineff[0]!.detail);
+});
+
+test("inefficiency: context bloat uses measured totalTokens deltas; absent usage fabricates nothing", () => {
+  const withUsage = jsonl([
+    { type: "session", version: 3, id: "sess-bloat" },
+    assistantTurn("1", null, [{ name: "bash", arguments: { command: 'grep "a" src/Foo.cs' } }], 200000),
+    assistantTurn("2", "1", [{ name: "bash", arguments: { command: 'grep "b" src/Foo.cs' } }], 208000),
+    assistantTurn("3", "2", [{ name: "bash", arguments: { command: 'grep "c" src/Foo.cs' } }], 216500),
+  ]);
+  const digest = buildSessionDigest(withUsage, "/x/s-bloat.jsonl", 1000, 300);
+  const ineff = digest.frictionSignals.filter((s) => s.kind === "inefficiency");
+  assert.equal(ineff.length, 1, JSON.stringify(digest.frictionSignals));
+  assert.ok(ineff[0]!.detail.includes("context growth tokens=16500"), ineff[0]!.detail);
+
+  const noUsage = jsonl([
+    { type: "session", version: 3, id: "sess-no-bloat" },
+    assistantTurn("1", null, [{ name: "bash", arguments: { command: 'grep "a" src/Foo.cs' } }]),
+    assistantTurn("2", "1", [{ name: "bash", arguments: { command: 'grep "b" src/Foo.cs' } }]),
+    assistantTurn("3", "2", [{ name: "bash", arguments: { command: 'grep "c" src/Foo.cs' } }]),
+  ]);
+  const cleanDigest = buildSessionDigest(noUsage, "/x/s-no-bloat.jsonl", 1000, 300);
+  // Without usage there is no measured bloat: the signal (probe repetition) may fire,
+  // but it must NOT carry a fabricated context-growth metric.
+  for (const sig of cleanDigest.frictionSignals.filter((s) => s.kind === "inefficiency")) {
+    assert.ok(!sig.detail.includes("context growth"), `fabricated bloat: ${sig.detail}`);
+  }
+});
+
+test("inefficiency signals never displace existing friction snapshots (cap 8 stands)", () => {
+  const records: unknown[] = [{ type: "session", version: 3, id: "sess-cap" }];
+  // 9 assistant→error pairs on the ACTIVE branch (each assistant's parent is the
+  // previous toolResult) → 9 tool_error signals; only the first 8 take snapshots (cap).
+  let prev: string | null = null;
+  for (let i = 0; i < 9; i++) {
+    const aid = `a${i}`;
+    const eid = `e${i}`;
+    records.push(assistantTurn(aid, prev, [{ name: "bash", arguments: { command: `cat unique-file-${i}.txt` } }]));
+    records.push({
+      type: "message",
+      id: eid,
+      parentId: aid,
+      message: { role: "toolResult", toolName: "bash", isError: true, content: [{ type: "text", text: `boom ${i}` }] },
+    });
+    prev = eid;
+  }
+  records.push(assistantTurn("final", prev, [{ name: "read", arguments: { path: "C:\\repo\\src\\Foo.cs", offset: 100, limit: 100 } }], 50000));
+  records.push(assistantTurn("final2", "final", [{ name: "read", arguments: { path: "C:/repo/src/Foo.cs", offset: 300, limit: 100 } }], 66000));
+  records.push(assistantTurn("final3", "final2", [{ name: "read", arguments: { path: "repo/src/Foo.cs", offset: 500, limit: 100 } }], 70000));
+
+  const digest = buildSessionDigest(jsonl(records), "/x/s-cap.jsonl", 1000, 200);
+  assert.ok(digest.frictionSignals.some((s) => s.kind === "inefficiency"), "inefficiency signal must survive even at cap");
+  assert.equal(digest.frictionSnapshots?.length, 8);
+  // The 9 error pairs (plus one repeated_tool among them) fill all 8 slots before the
+  // inefficiency target is evaluated — nothing may be displaced.
+  assert.ok(!digest.frictionSnapshots!.some((s) => s.kind === "inefficiency"), "inefficiency must not displace existing snapshots");
+});
+
 test("orchestration frames (taskflow task briefs) do not count as user corrections", () => {
   const brief = [
     "Task: Continue the SAME worker session. Cycle 1. HARD RULES: never call bd, never commit,",

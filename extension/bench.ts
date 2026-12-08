@@ -1048,6 +1048,7 @@ const FRICTION_PRIORITY: Record<FrictionSnapshot["kind"], number> = {
   tool_error: 3,
   repeated_tool: 2,
   abort: 1,
+  inefficiency: 2,
 };
 
 /**
