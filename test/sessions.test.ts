@@ -453,16 +453,23 @@ function renderSignals(frictionSignals: { kind: "inefficiency" | "tool_error"; d
   return formatSessionDigests([{ sessionId: "render", filePath: "", mtimeMs: 0, turnCount: 1, toolErrorCount: 0, frictionSignals, excerpts: [] }]);
 }
 
-test("digest rendering aggregates inefficiency signals beyond five", () => {
-  const signals = Array.from({ length: 8 }, (_, i) => ({ kind: "inefficiency" as const, detail: `target churn calls=${i} context growth tokens=${i * 100} target-${i}` }));
+test("digest rendering aggregates inefficiency signals beyond the cap", () => {
+  const signals = Array.from({ length: 25 }, (_, i) => ({ kind: "inefficiency" as const, detail: `target churn calls=${i} context growth tokens=${i * 100} target-${i}` }));
   const output = renderSignals(signals);
-  assert.equal((output.match(/  - \[inefficiency\]/g) ?? []).length, 6);
-  assert.match(output, /\+3 more inefficiency signals \(worst: .*target-2/);
+  assert.equal((output.match(/  - \[inefficiency\]/g) ?? []).length, 21);
+  assert.match(output, /\+5 more inefficiency signals \(worst: .*target-4/);
 });
 
 test("digest rendering leaves three inefficiency signals unaggregated", () => {
   const output = renderSignals([1, 2, 3].map(i => ({ kind: "inefficiency" as const, detail: `target-${i}` })));
   assert.equal((output.match(/  - \[inefficiency\]/g) ?? []).length, 3);
+  assert.doesNotMatch(output, /more inefficiency signals/);
+});
+
+test("digest rendering leaves twenty inefficiency signals unaggregated (cap is inclusive)", () => {
+  const signals = Array.from({ length: 20 }, (_, i) => ({ kind: "inefficiency" as const, detail: `context growth tokens=${1000 - i} target-${i}` }));
+  const output = renderSignals(signals);
+  assert.equal((output.match(/  - \[inefficiency\]/g) ?? []).length, 20);
   assert.doesNotMatch(output, /more inefficiency signals/);
 });
 
@@ -480,7 +487,7 @@ test("digest rendering prioritizes context growth tokens", () => {
     { kind: "inefficiency" as const, detail: "context growth tokens=2 target-h" },
     { kind: "inefficiency" as const, detail: "target churn calls=12 context growth tokens=50 target-i" },
   ]);
-  assert.deepEqual([...output.matchAll(/target-([a-i])/g)].map(m => m[1]), ["a", "i", "b", "d", "f", "g"]);
+  assert.deepEqual([...output.matchAll(/target-([a-i])/g)].map(m => m[1]), ["a", "i", "b", "d", "f", "g", "e", "c", "h"]);
 });
 
 test("digest rendering preserves non-inefficiency signals", () => {

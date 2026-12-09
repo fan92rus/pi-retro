@@ -623,7 +623,7 @@ export function collectRecentSessionsForHistoryCheck(
   return digests;
 }
 
-const MAX_RENDERED_INEFFICIENCY = 5;
+const MAX_RENDERED_INEFFICIENCY = 20;
 
 export function formatSessionDigests(digests: SessionDigest[]): string {
   if (digests.length === 0) {
